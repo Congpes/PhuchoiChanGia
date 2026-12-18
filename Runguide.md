@@ -22,10 +22,10 @@ flutter doctor
 
 ## 2. Clone dự án
 
-Tải nhánh web `codex/web-20261218` bằng lệnh sau.
+Tải nhánh web `Cong` bằng lệnh sau.
 
 ```powershell
-git clone -b codex/web-20261218 --single-branch https://github.com/Congpes/PhuchoiChanGia.git
+git clone -b Cong --single-branch https://github.com/Congpes/PhuchoiChanGia.git
 cd PhuchoiChanGia
 ```
 
