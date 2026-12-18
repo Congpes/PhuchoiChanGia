@@ -77,9 +77,10 @@ Các phần bên dưới mô tả bộ profile v1 và quy trình ban đầu, đ�
 
 ## Cách chạy
 
-Đóng cửa sổ transmitter cũ để giải phóng cổng COM, mở
-`chay_fsr_hieu_chinh_hai_chan.bat` tại thư mục dự án, chọn đơn vị Newton.
-Nếu chỉ muốn bật chân phải như trước, dùng `chay_fsr_hieu_chinh_phai.bat`.
+Trên web, đóng transmitter để giải phóng cổng COM rồi làm theo
+[hướng dẫn kết nối FSR](../Runguide.md#7-kết-nối-fsr).
+
+Quy trình thử ban đầu dùng `FSR_Transmitter_2.py` với hồ sơ hiệu chuẩn.
 Đây là chế độ opt-in, chỉ dùng đúng hai miếng đã ghi log và cùng cách lắp.
 Chạy `FSR_Transmitter_2.py` bình thường không có tham số sẽ dùng công thức cũ.
 Hai profile chọn theo đúng bên; bên không nạp profile giữ nguyên. Không đổi
