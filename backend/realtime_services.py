@@ -8,8 +8,10 @@ import threading
 import time
 import traceback
 import uuid
+from functools import lru_cache
 from bisect import bisect_left
 from collections import deque
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,13 +22,15 @@ from fastapi.responses import Response, StreamingResponse
 
 from algorithms import analyze_cropped_segment
 from camera_fusion import frontal_metrics
+from regional_fsi import compare as compare_regional_fsi, recording_readiness, usable_phase_clock
+from fsr_web_calibration import LIFT_MAX_METHOD, FootCalibration, profile_catalog
 from database import get_db_connection
 from fsr_force import matrix_to_newton, matrix_total, region_totals
 from fsr_serial import (
     FsrSerialFrameParser, configured_serial_ports,
     read_fsr_serial_chunk, serial_retry_delay,
 )
-from fsr_step_pipeline import FsrStepPipeline, VALID_WINDOWS
+from fsr_step_pipeline import FsrStepPipeline, VALID_WINDOWS, force_replay
 from gait_cycle_pipeline import (
     analyze_gait_cycles,
     build_synchronized_gait_cycles,
@@ -36,7 +40,11 @@ from gait_cycle_pipeline import (
 from pose_identity_lock import PoseIdentityLock
 from performance_metrics import PerformanceMonitor
 from phone_demo_library import install_phone_demo_library
-from measurement_smoothing import FsrMedianFilter
+from measurement_sync import (
+    CAMERA_GAP, FORCE_GAP, Stream, complete_contacts, complete_pairs, contact_offsets,
+    overlap, synchronize, valid_frames,
+)
+from measurement_smoothing import ANGLE_KEYS, FILTER_VERSION, angle_timeline
 from pose_angle_overlay import (
     draw_joint_angle_labels, draw_frontal_trunk_label,
     draw_sagittal_trunk_label, pose_frame_matches_source,
@@ -47,10 +55,10 @@ from stereo_calibration import StereoCalibrationError
 
 ANALYSIS_ALGORITHM_VERSION = os.getenv(
     "GAIT_ANALYSIS_VERSION",
-    "raw-replay-v6-adjacent-step-pairing",
+    "raw-replay-v9-camera-fsr-sync",
 )
 TRUNK_REALTIME_WINDOW_SECONDS = 3.0
-POSE_REPLAY_MAX_GAP_SECONDS = 0.35
+POSE_REPLAY_MAX_GAP_SECONDS = CAMERA_GAP
 
 
 def finite_json(value):
@@ -65,6 +73,22 @@ def finite_json(value):
         number = float(value)
         return number if np.isfinite(number) else None
     return value
+
+
+def mean_peak_clearance_cm(analysis):
+    """Average the saved camera-derived peak over valid cycles on each side."""
+    peaks = {"left": [], "right": []}
+    cycles = analysis.get("cycles") if isinstance(analysis, dict) else None
+    for cycle in cycles if isinstance(cycles, list) else []:
+        for side, values in peaks.items():
+            foot = cycle.get(side) if isinstance(cycle, dict) else None
+            summary = foot.get("footClearance") if isinstance(foot, dict) else None
+            if not isinstance(summary, dict) or summary.get("method") != "lowest_shoe_peak_and_swing_toe_p15":
+                continue
+            peak = summary.get("peakCm")
+            if type(peak) in (int, float) and np.isfinite(peak) and peak >= 0:
+                values.append(peak)
+    return {side: float(np.mean(values)) if values else None for side, values in peaks.items()}
 
 
 def analysis_scan_updates(gait_analysis, fsr_analysis):
@@ -127,6 +151,9 @@ def analysis_scan_updates(gait_analysis, fsr_analysis):
                     fsi_values.append(value)
         if fsi_values:
             updates["plantar_load_symmetry"] = float(np.mean(fsi_values))
+        elif "ranges" in (fsr_analysis.get("synchronization") or {}):
+            # Clear any earlier summary when no pair survived this reanalysis.
+            updates["plantar_load_symmetry"] = None
     return updates
 
 
@@ -464,6 +491,13 @@ def lateral_trunk_feedback(
 def install_realtime_services(app, state):
     """Install local camera archiving, FSR reception, and virtual clip APIs."""
     install_phone_demo_library(app)
+    clock = getattr(state, "acquisition_time", lambda: time.time())
+    camera_streams = {}
+    force_streams = {side: Stream() for side in ("left", "right")}
+
+    def live_ranges():
+        return overlap(force_streams["left"].ranges, force_streams["right"].ranges)
+
     recordings_dir = Path(
         os.getenv(
             "GAIT_RECORDINGS_DIR",
@@ -503,9 +537,9 @@ def install_realtime_services(app, state):
     }
     fsr_lock = threading.Lock()
     latest_fsr = {"left": None, "right": None}
+    web_calibration = {side: FootCalibration(side) for side in latest_fsr}
     recorded_fsr_samples = []
     fsr_steps = FsrStepPipeline(window_size=5)
-    fsr_median_filter = FsrMedianFilter()
     fsr_serial_status_lock = threading.Lock()
     # Windows Bluetooth SPP is prone to WinError 121 when two outgoing COM
     # ports are opened at exactly the same time.  Only serialize the short
@@ -513,8 +547,7 @@ def install_realtime_services(app, state):
     fsr_serial_open_lock = threading.Lock()
     fsr_serial_worker_ports = set()
     fsr_serial_status = {
-        # The backend owns both outgoing Bluetooth COM ports. The old external
-        # transmitter remains compatible through UDP but is no longer required.
+        # The backend reads the two Bluetooth COM ports directly.
         'enabled': os.getenv('FSR_SERIAL_AUTO', 'true').lower() in ('1', 'true', 'yes'),
         'started': False,
         'ports': [],
@@ -550,6 +583,9 @@ def install_realtime_services(app, state):
     )
 
     conn = get_db_connection()
+    conn.execute("""CREATE TABLE IF NOT EXISTS regional_fsi_reviews (
+        scan_id TEXT PRIMARY KEY REFERENCES scans(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL, payload TEXT NOT NULL)""")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS fsr_region_analyses (
             scan_id TEXT PRIMARY KEY,
@@ -688,23 +724,18 @@ def install_realtime_services(app, state):
             return [list(column) for column in zip(*rows)]
         return rows
 
-    def filter_fsr_matrix(side, matrix):
-        """Restore the old per-cell median; rawAdcValues stays immutable."""
-        return fsr_median_filter.apply(side, matrix, time.monotonic())
-
     def reprocess_fsr_samples(samples):
-        """Rebuild Newton/regions from immutable ADC values with fresh filters."""
-        windows = {
-            "left": deque(maxlen=5),
-            "right": deque(maxlen=5),
-        }
+        """Rebuild each observation from the ADC values at its own timestamp."""
         rebuilt = []
-        for source in sorted(samples, key=lambda item: float(item.get("time", 0.0))):
+        for source in samples:
             side = str(source.get("side", "")).lower()
-            if side not in windows:
+            if side not in ("left", "right"):
                 continue
             source_unit = str(source.get("sourceUnit", "")).lower()
             packet_force = normalize_matrix(source.get("forceValues", []))
+            if source.get("zeroMethod") in ("web_stable_lift", LIFT_MAX_METHOD) and packet_force:
+                rebuilt.append(dict(source))
+                continue
             if source_unit == "newton" and packet_force:
                 # Newton selected in the verified transmitter is the canonical
                 # displayed force. Preserve it exactly during replay instead of
@@ -729,15 +760,14 @@ def install_realtime_services(app, state):
             raw_matrix = normalize_matrix(raw_source)
             if not raw_matrix:
                 continue
-            filtered = raw_matrix
             force_matrix, force_unit, force_source = matrix_to_newton(
-                filtered,
+                raw_matrix,
                 "raw_adc",
             )
             sample = dict(source)
             sample.update({
                 "rawAdcValues": raw_matrix,
-                "values": filtered,
+                "values": raw_matrix,
                 "forceValues": force_matrix,
                 "regions": region_totals(force_matrix),
                 "total": matrix_total(force_matrix),
@@ -748,27 +778,14 @@ def install_realtime_services(app, state):
             rebuilt.append(sample)
         return rebuilt
 
-    def build_region_analysis(
-        samples,
-        start_t,
-        end_t,
-        window_size=0,
-        *,
-        session_id=None,
-        reprocess_raw=False,
-    ):
+    def detect_force_steps(selected, window_size=0):
         pipeline = FsrStepPipeline(window_size=window_size)
-        source_samples = reprocess_fsr_samples(samples) if reprocess_raw else samples
-        selected = sorted(
-            (
-                sample for sample in source_samples
-                if start_t <= sample["time"] <= end_t
-            ),
-            key=lambda sample: sample["time"],
-        )
-        replay_frames = []
-        last_replay_time = {"left": None, "right": None}
+        segments = {}
         for sample in selected:
+            side = sample["side"]
+            if side in segments and segments[side] != sample["syncSegment"]:
+                pipeline.interrupt(side)
+            segments[side] = sample["syncSegment"]
             pipeline.set_force_metadata(
                 sample.get("unit", "N_estimated"),
                 sample.get("forceSource", "formula_estimate"),
@@ -779,23 +796,23 @@ def install_realtime_services(app, state):
                 sample["regions"],
                 sample.get("forceValues"),
             )
-            # Retain a 15 Hz stream for visual replay.  It is dense enough to
-            # follow a video scrubber while keeping stored clip analyses compact.
-            side = sample["side"]
-            previous = last_replay_time.get(side)
-            if previous is None or sample["time"] - previous >= 1.0 / 15.0:
-                replay_frames.append({
-                    "time": round(float(sample["time"]), 4),
-                    "side": side,
-                    "unit": sample.get("unit", "N_estimated"),
-                    "regions": sample["regions"],
-                    "values": sample.get("values", []),
-                    "forceValues": sample.get("forceValues", []),
-                    "sequence": sample.get("sequence"),
-                    "sampledAt": sample.get("sampledAt"),
-                    "transportLatencyMs": sample.get("transportLatencyMs"),
-                })
-                last_replay_time[side] = sample["time"]
+        return pipeline
+
+    def build_region_analysis(
+        samples,
+        start_t,
+        end_t,
+        window_size=0,
+        *,
+        session_id=None,
+        stored_archive_id=None,
+        reprocess_raw=False,
+    ):
+        source_samples = reprocess_fsr_samples(samples) if reprocess_raw else samples
+        frames = frame_index(session_id, {"id": stored_archive_id}) if stored_archive_id else {}
+        selected, _, sync = synchronize(source_samples, frames, start_t, end_t)
+        pipeline = detect_force_steps(selected, window_size)
+        replay_frames, sample_rate = force_replay(selected)
         if session_id:
             context = patient_measurement_context(session_id)
             healthy_leg = context["healthySide"]
@@ -803,13 +820,19 @@ def install_realtime_services(app, state):
         else:
             healthy_leg = getattr(state, "healthy_leg", "LEFT")
             prosthetic_leg = getattr(state, "prosthetic_leg", "RIGHT")
+        candidates = pipeline.all_pairs()
+        usable = complete_pairs(candidates, sync["ranges"])
+        sync["excludedPairs"] = len(candidates) - len(usable)
         result = pipeline.analysis(
             healthy_leg=healthy_leg,
             prosthetic_leg=prosthetic_leg,
+            pairs=usable,
         )
-        result["cycleAnchors"] = pipeline.all_pairs()
+        result["cycleAnchors"] = usable
+        result["contactEvents"] = complete_contacts(pipeline.contact_events(), sync["ranges"])
         result["replayFrames"] = replay_frames
-        result["replaySampleRateHz"] = 15
+        result["replaySampleRateHz"] = sample_rate
+        result["denoising"] = FILTER_VERSION
         result["reprocessedFromRawAdc"] = bool(
             reprocess_raw
             and any(
@@ -824,7 +847,7 @@ def install_realtime_services(app, state):
             if sample.get("transportLatencyMs") is not None
         ]
         result["synchronization"] = {
-            "clock": "shared_system_clock",
+            **sync,
             "sampleCount": len(selected),
             "sourceTimestampCount": len(timestamped),
             "sourceTimestampCoverage": (
@@ -838,6 +861,7 @@ def install_realtime_services(app, state):
             ),
         }
         return finite_json(result)
+
     def reset_live_gait_cycles():
         nonlocal gait_pair_sequence, last_camera_cycle_end, live_cycle_source
         # Keep lock order consistent with get_gait_steps -> build_live_gait.
@@ -903,16 +927,11 @@ def install_realtime_services(app, state):
             "prostheticSide": str(row["prosthetic_leg"] if row else "RIGHT").lower(),
         }
 
-    def stored_view_width_ratio(path, start_t, end_t, timeline_duration):
+    def stored_view_width_ratio(detector, path, start_t, end_t, timeline_duration):
         """Estimate whether a stored view is frontal (wide hips) or sagittal."""
         capture = cv2.VideoCapture(str(path))
         if not capture.isOpened():
             return None
-        detector = state.mp_pose.Pose(
-            static_image_mode=True,
-            model_complexity=0,
-            min_detection_confidence=0.50,
-        )
         ratios = []
         try:
             for timeline_t in np.linspace(start_t, end_t, 12):
@@ -943,7 +962,6 @@ def install_realtime_services(app, state):
                 )))
                 ratios.append(abs(left_hip["x"] - right_hip["x"]) / torso)
         finally:
-            detector.close()
             capture.release()
         return float(np.median(ratios)) if ratios else None
 
@@ -966,7 +984,6 @@ def install_realtime_services(app, state):
             if not path.is_file():
                 continue
             duration = video_timeline_duration(session_id, video_id)
-            ratio = stored_view_width_ratio(path, start_t, end_t, duration)
             metadata_capture = cv2.VideoCapture(str(path))
             frame_width = int(metadata_capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
             frame_height = int(metadata_capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
@@ -975,7 +992,7 @@ def install_realtime_services(app, state):
                 "id": video_id,
                 "path": path,
                 "duration": duration,
-                "widthRatio": ratio,
+                "widthRatio": None,
                 "frameTimes": video_frame_times(session_id, video_id),
                 "imageSize": (
                     [frame_width, frame_height]
@@ -985,6 +1002,15 @@ def install_realtime_services(app, state):
             }
         if not candidates:
             return None
+        with closing(state.create_pose_detector()) as detector:
+            return analyze_video_views(detector, session_id, candidates, start_t, end_t,
+                                       fsr_anchors, fsr_contacts)
+
+    def analyze_video_views(detector, session_id, candidates, start_t, end_t, fsr_anchors, fsr_contacts):
+        for item in candidates.values():
+            item["widthRatio"] = stored_view_width_ratio(
+                detector, item["path"], start_t, end_t, item["duration"]
+            )
         measurable = [
             (view, item)
             for view, item in candidates.items()
@@ -1006,8 +1032,7 @@ def install_realtime_services(app, state):
             capture, start_t, selected["duration"]
         )
         media_end = video_media_position(capture, end_t, selected["duration"])
-        capture.set(cv2.CAP_PROP_POS_MSEC, media_start * 1000.0)
-        detector = state.create_pose_detector()
+        seek_recording(capture, selected["frameTimes"], start_t, media_start)
         identity = PoseIdentityLock()
         samples = []
         pose_replay = {"frontal": [], "sagittal": []}
@@ -1016,7 +1041,7 @@ def install_realtime_services(app, state):
         try:
             while capture.isOpened():
                 media_position = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
-                if media_position > media_end + 1.0 / max(1.0, nominal_fps):
+                if not selected["frameTimes"] and media_position > media_end + 1.0 / max(1.0, nominal_fps):
                     break
                 ok, frame = capture.read()
                 if not ok or frame is None:
@@ -1030,6 +1055,8 @@ def install_realtime_services(app, state):
                     if 0 <= source_frame_index < len(frame_times)
                     else None
                 )
+                if frame_times and timeline_time is None:
+                    continue
                 if timeline_time is not None:
                     timestamp = float(timeline_time)
                     if timestamp < start_t:
@@ -1047,7 +1074,7 @@ def install_realtime_services(app, state):
                     )
                 result = detector.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 if result.pose_landmarks:
-                    locked = identity.update(result.pose_landmarks, timestamp)
+                    locked = identity.landmarks_for_result(result, timestamp)
                     pose_replay[selected_view].append({
                         "time": round(float(timestamp), 4),
                         "sourceFrameIndex": source_frame_index,
@@ -1077,7 +1104,6 @@ def install_realtime_services(app, state):
                         previous = sample
                 frame_index += 1
         finally:
-            detector.close()
             capture.release()
 
         # Keep the timestamps even when angles are unavailable. Foot cues can
@@ -1104,15 +1130,14 @@ def install_realtime_services(app, state):
             frontal_end = video_media_position(
                 frontal_capture, end_t, frontal_candidate["duration"]
             )
-            frontal_capture.set(cv2.CAP_PROP_POS_MSEC, frontal_start * 1000.0)
-            frontal_detector = state.create_pose_detector()
+            seek_recording(frontal_capture, frontal_candidate["frameTimes"], start_t, frontal_start)
             frontal_identity = PoseIdentityLock()
             try:
                 while frontal_capture.isOpened():
                     media_position = (
                         frontal_capture.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
                     )
-                    if media_position > frontal_end + 1.0 / max(1.0, frontal_fps):
+                    if not frontal_candidate["frameTimes"] and media_position > frontal_end + 1.0 / max(1.0, frontal_fps):
                         break
                     ok, frame = frontal_capture.read()
                     if not ok or frame is None:
@@ -1126,6 +1151,8 @@ def install_realtime_services(app, state):
                         if 0 <= source_frame_index < len(frontal_frame_times)
                         else None
                     )
+                    if frontal_frame_times and timeline_time is None:
+                        continue
                     if timeline_time is not None:
                         timestamp = float(timeline_time)
                         if timestamp < start_t:
@@ -1141,13 +1168,13 @@ def install_realtime_services(app, state):
                         timestamp = start_t + max(0.0, min(1.0, fraction)) * (
                             end_t - start_t
                         )
-                    result = frontal_detector.process(
+                    result = detector.process(
                         cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     )
                     frontal_processed += 1
                     if not result.pose_landmarks:
                         continue
-                    locked = frontal_identity.update(result.pose_landmarks, timestamp)
+                    locked = frontal_identity.landmarks_for_result(result, timestamp)
                     pose_replay[frontal_view].append({
                         "time": round(float(timestamp), 4),
                         "landmarks": state.pose_landmark_mapping(locked),
@@ -1164,7 +1191,6 @@ def install_realtime_services(app, state):
                         lateral_observations.append((timestamp, lateral))
                         frontal_detected += 1
             finally:
-                frontal_detector.close()
                 frontal_capture.release()
 
         def matched_lateral(timestamp):
@@ -1277,8 +1303,10 @@ def install_realtime_services(app, state):
                 "frontal": pose_source_sizes.get("sagittal", [640, 480]),
                 "sagittal": pose_source_sizes.get("frontal", [640, 480]),
             }
+        timeline = angle_timeline(timestamps, signals)
         analysis.update({
             "source": "saved_video_pose",
+            "denoising": FILTER_VERSION,
             "event": cycle_detection.get(
                 "event", "completed_step_from_knee_and_foot_motion"
             ),
@@ -1301,6 +1329,7 @@ def install_realtime_services(app, state):
             "footClearanceCalibration": clearance,
             "cycleDetection": cycle_detection,
             "videoPoseAnalysis": {
+                "poseModel": getattr(state, "POSE_MODEL_NAME", None),
                 "selectedStoredView": selected_view,
                 "selectedWidthRatio": selected["widthRatio"],
                 "storedRolesReversed": selected_view == "frontal",
@@ -1313,27 +1342,15 @@ def install_realtime_services(app, state):
                 # Retain the continuous central-axis waveform for replay in
                 # Scan. Cycle-normalized curves remain the source for Mean/SD
                 # in Analysis; this stream follows the video clock directly.
+                "angleTimeline": timeline,
                 "continuousTrunk": {
-                    "timestamps": [round(float(value), 4) for value in timestamps],
-                    "trunk": [
-                        (
-                            round(float(item["trunk_tilt"]), 4)
-                            if np.isfinite(float(item.get(
-                                "trunk_tilt", float("nan")
-                            )))
-                            else None
-                        )
-                        for item in measurement_samples
-                    ],
-                    "lateral_trunk": [
-                        round(float(value), 4) if np.isfinite(value) else None
-                        for value in lateral_signal
-                    ],
+                    key: timeline[key] for key in ("timestamps", "trunk", "lateral_trunk")
                 },
             },
             "poseReplay": {
                 "schemaVersion": 1,
                 "unit": "normalized_image",
+                "poseModel": getattr(state, "POSE_MODEL_NAME", None),
                 "algorithmVersion": ANALYSIS_ALGORITHM_VERSION,
                 "sourceSizes": pose_source_sizes,
                 "views": pose_replay,
@@ -1355,6 +1372,23 @@ def install_realtime_services(app, state):
         })
         return finite_json(analysis)
 
+    def live_gait_snapshot():
+        """Share the same live window between charts and lightweight feedback."""
+        gait_lock = getattr(state, "live_gait_lock", None)
+        if gait_lock is None:
+            samples = list(getattr(state, "live_gait_samples", []))
+        else:
+            with gait_lock:
+                samples = list(getattr(state, "live_gait_samples", []))
+        cutoff = clock() - 30.0
+        return [sample for sample in samples if sample.get("time", 0.0) >= cutoff]
+
+    @app.get("/gait/lateral-trunk-feedback")
+    def get_lateral_trunk_feedback():
+        # Scan only needs this small summary. Running cycle/clearance analysis
+        # here competes with both Pose graphs and evicts the charts' cache key.
+        return finite_json(lateral_trunk_feedback(live_gait_snapshot()))
+
     def build_live_gait(
         window_size=5,
         recorded_range=None,
@@ -1370,14 +1404,7 @@ def install_realtime_services(app, state):
         live_waveform = None
         source_fsr_contacts = list(fsr_contacts or [])
         if recorded_range is None:
-            gait_lock = getattr(state, "live_gait_lock", None)
-            if gait_lock is None:
-                samples = list(getattr(state, "live_gait_samples", []))
-            else:
-                with gait_lock:
-                    samples = list(getattr(state, "live_gait_samples", []))
-            cutoff = time.time() - 30.0
-            samples = [sample for sample in samples if sample.get("time", 0.0) >= cutoff]
+            samples = live_gait_snapshot()
             quality_samples = [sample.get("poseQuality", {}) for sample in samples]
             measurement_samples = samples
             rejected_sample_count = sum(not any(
@@ -1425,72 +1452,20 @@ def install_realtime_services(app, state):
                 else {**sample, 'footTracking': {}}
                 for sample in samples
             ]
-            # Central trunk tilt is continuous, independent of left/right step
-            # completion. Preserve its rolling signal alongside paired angles.
-            # Expose a compact rolling signal alongside the normalized cycles;
-            # the UI uses it only for the live waveform and keeps Mean comparison
-            # based exclusively on completed, paired cycles.
-            if measurement_samples:
-                waveform_end = float(measurement_samples[-1]["time"])
-                waveform_start = max(
-                    float(measurement_samples[0]["time"]),
-                    waveform_end - TRUNK_REALTIME_WINDOW_SECONDS,
-                )
-                waveform_samples = [
-                    sample for sample in measurement_samples
-                    if float(sample["time"]) >= waveform_start
-                ]
+            if timestamps:
+                start = max(timestamps[0], timestamps[-1] - TRUNK_REALTIME_WINDOW_SECONDS)
+                index = next(i for i, t in enumerate(timestamps) if t >= start)
+                timeline = angle_timeline(timestamps[index:], {
+                    k: signals[k][index:] for k in ANGLE_KEYS
+                })
+                central = {k: timeline[k] for k in ("trunk", "lateral_trunk")}
                 live_waveform = {
                     "windowSeconds": TRUNK_REALTIME_WINDOW_SECONDS,
-                    "timestamps": [
-                        round(float(sample["time"]) - waveform_start, 3)
-                        for sample in waveform_samples
-                    ],
-                    # Trunk inclination is one central shoulder-hip axis, not
-                    # a separate left/right measurement. Keep a dedicated
-                    # stream for realtime; left/right remain for compatibility.
-                    "central": {
-                        "trunk": [
-                            round(float(sample["trunk_tilt"]), 3)
-                            for sample in waveform_samples
-                        ],
-                        "lateral_trunk": [
-                            (
-                                round(float(sample["frontal_trunk_lean"]), 3)
-                                if np.isfinite(float(sample.get(
-                                    "frontal_trunk_lean", float("nan")
-                                )))
-                                else None
-                            )
-                            for sample in waveform_samples
-                        ],
-                    },
-                    "left": {
-                        "knee": [round(float(sample["left_knee"]), 3) for sample in waveform_samples],
-                        "hip": [round(float(sample["left_hip"]), 3) for sample in waveform_samples],
-                        "trunk": [round(float(sample["trunk_tilt"]), 3) for sample in waveform_samples],
-                        "lateral_trunk": [
-                            (
-                                round(float(sample["frontal_trunk_lean"]), 3)
-                                if np.isfinite(float(sample.get("frontal_trunk_lean", float("nan"))))
-                                else None
-                            )
-                            for sample in waveform_samples
-                        ],
-                    },
-                    "right": {
-                        "knee": [round(float(sample["right_knee"]), 3) for sample in waveform_samples],
-                        "hip": [round(float(sample["right_hip"]), 3) for sample in waveform_samples],
-                        "trunk": [round(float(sample["trunk_tilt"]), 3) for sample in waveform_samples],
-                        "lateral_trunk": [
-                            (
-                                round(float(sample["frontal_trunk_lean"]), 3)
-                                if np.isfinite(float(sample.get("frontal_trunk_lean", float("nan"))))
-                                else None
-                            )
-                            for sample in waveform_samples
-                        ],
-                    },
+                    "timestamps": [t - start for t in timeline["timestamps"]],
+                    "central": central,
+                    **{side: {**central, "knee": timeline[f"{side}_knee"],
+                              "hip": timeline[f"{side}_hip"]}
+                       for side in ("left", "right")},
                 }
         else:
             start_t, end_t = recorded_range
@@ -1530,21 +1505,24 @@ def install_realtime_services(app, state):
                 ),
             }
             signals = {}
+            recorded_timeline = {}
+            reliable_set = set(reliable_indices)
             for name, values in recorded_signals.items():
                 side = name.split("_", 1)[0] if name.startswith(("left_", "right_")) else None
                 metric = name.split("_", 1)[1] if side else name
                 signal = []
-                for index in reliable_indices:
+                for index in indices:
                     quality = recorded_quality[index] if index < len(recorded_quality) else {}
                     valid = (
-                        gait_side_sample_reliable(quality, side)
+                        gait_side_sample_reliable(quality, side, metric)
                         if side and metric in ("knee", "hip")
                         else gait_trunk_sample_reliable(quality)
                         if name == "trunk"
                         else True
                     )
                     signal.append(values[index] if valid and index < len(values) else float("nan"))
-                signals[name] = signal
+                recorded_timeline[name] = signal
+                signals[name] = [v for i, v in zip(indices, signal) if i in reliable_set]
             recorded_tracking = list(getattr(state, "recorded_foot_tracking", []))
             geometry_samples = [
                 {
@@ -1575,11 +1553,10 @@ def install_realtime_services(app, state):
         if fsr_anchors is None:
             if recorded_range is None:
                 with fsr_lock:
-                    source_fsr_anchors = fsr_steps.all_pairs()
-                    source_fsr_contacts = fsr_steps.contact_events()
-                fsr_timestamps_are_relative = bool(
-                    getattr(state, "is_recording", False)
-                )
+                    ranges = live_ranges()
+                    source_fsr_anchors = complete_pairs(fsr_steps.all_pairs(), ranges)
+                    source_fsr_contacts = complete_contacts(fsr_steps.contact_events(), ranges)
+                    fsr_timestamps_are_relative = bool(getattr(state, "is_recording", False))
             else:
                 # Recorded arrays need anchors rebuilt from the same selected
                 # FSR sidecar range.  Never reuse possibly stale live anchors.
@@ -1669,7 +1646,7 @@ def install_realtime_services(app, state):
             healthy_leg=getattr(state, "healthy_leg", "LEFT"),
             prosthetic_leg=getattr(state, "prosthetic_leg", "RIGHT"),
         )
-        pose_age = time.time() - float(getattr(state, "latest_sagittal_pose_at", 0.0) or 0.0)
+        pose_age = clock() - float(getattr(state, "latest_sagittal_pose_at", 0.0) or 0.0)
         pose_detected = bool(timestamps) if recorded_range is not None else pose_age < 1.5
         pose_quality = summarize_pose_quality(
             quality_samples,
@@ -1706,70 +1683,68 @@ def install_realtime_services(app, state):
                 if len(cycles) == 0 else ""
             ),
         })
+        result["denoising"] = FILTER_VERSION
+        if recorded_range is not None:
+            result["angleTimeline"] = angle_timeline(
+                [timestamps_all[i] for i in indices], recorded_timeline
+            )
         if live_waveform is not None:
             result["liveWaveform"] = live_waveform
         result["lateralTrunkFeedback"] = lateral_trunk_feedback(
             measurement_samples if recorded_range is None else []
         )
         return finite_json(result)
-    def ingest_serial_fsr(side, matrix, port):
-        side = str(side).lower()
-        matrix = normalize_matrix(matrix)
-        if side not in latest_fsr or not matrix:
-            return
-        raw_adc_matrix = [list(row) for row in matrix]
-        matrix = filter_fsr_matrix(side, matrix)
-        force_matrix, force_unit, force_source = matrix_to_newton(matrix, 'raw_adc')
-        sample_regions = region_totals(force_matrix)
-        received_at = time.time()
-        sample = {
-            'side': side,
-            'deviceId': port,
-            'unit': force_unit,
-            'sourceUnit': 'raw_adc',
-            'forceSource': force_source,
-            'rows': len(matrix),
-            'columns': len(matrix[0]),
-            'values': matrix,
-            'rawAdcValues': raw_adc_matrix,
-            'forceValues': force_matrix,
-            'regions': sample_regions,
-            'total': matrix_total(force_matrix),
-            'sampledAt': received_at,
-            'receivedAt': received_at,
-            'transportLatencyMs': 0.0,
-            'timestampValid': False,
-            'source': f'serial:{port}',
-        }
-        stored_sample = None
+
+    def ingest_serial_fsr(side, matrix, port, connection_id, received_at, batch_size):
+        raw_adc = normalize_matrix(matrix)
+        if side not in latest_fsr or not raw_adc:
+            return False
         with fsr_lock:
+            setup = web_calibration[side]
+            source = (port, connection_id)
+            # Detect events and tare on this frame. A trailing five-frame median
+            # previously attributed earlier forces to the latest timestamp.
+            force, unit, force_source = matrix_to_newton(raw_adc, 'raw_adc')
+            setup.observe(source, received_at, force)
+            recording = getattr(state, 'is_recording', False)
+            session = (getattr(state, 'active_session_id', '') or '') if recording else None
+            metadata = {'zeroApplied': False, 'zeroCollecting': False}
+            corrected = setup.apply(force, metadata, session)
+            if corrected is not None:
+                force = corrected
+                if metadata.get('calibratedCells'):
+                    unit, force_source = 'N', 'serial_cell_calibration'
+            regions = region_totals(force)
+            sample = {
+                **metadata, 'side': side, 'deviceId': port, 'source': f'serial:{port}',
+                'unit': unit, 'sourceUnit': 'raw_adc', 'forceSource': force_source,
+                'rows': len(raw_adc), 'columns': len(raw_adc[0]),
+                'values': raw_adc, 'rawAdcValues': raw_adc, 'forceValues': force,
+                'connectionId': connection_id,
+                'regions': regions, 'total': matrix_total(force),
+                'sampledAt': received_at, 'receivedAt': received_at,
+                'timestampSource': 'serial_read_complete', 'serialBatchSize': batch_size,
+                'timestampValid': False, 'transportLatencyMs': None,
+            }
+            step_time = received_at - state.record_start_time if recording else received_at
+            if step_time < 0:
+                return False
+            row = dict(sample, time=step_time)
+            stream = force_streams[side]
+            previous = len(stream.ranges)
+            accepted = stream.accept_force(row)
+            if recording:
+                # Commit raw observations in order, including ambiguous batches.
+                recorded_fsr_samples.append(row)
+                append_archive_fsr_sample(row)
+            if not accepted:
+                return False
             latest_fsr[side] = sample
-            step_time = (
-                max(0.0, sample['receivedAt'] - state.record_start_time)
-                if getattr(state, 'is_recording', False)
-                else sample['receivedAt']
-            )
-            fsr_steps.set_force_metadata(force_unit, force_source)
-            fsr_steps.add_sample(side, step_time, sample_regions, force_matrix)
-            if getattr(state, 'is_recording', False):
-                stored_sample = {
-                    'time': max(0.0, sample['sampledAt'] - state.record_start_time),
-                    'side': side,
-                    'total': sample['total'],
-                    'regions': sample_regions,
-                    'values': matrix,
-                    'rawAdcValues': raw_adc_matrix,
-                    'forceValues': force_matrix,
-                    'unit': force_unit,
-                    'sourceUnit': 'raw_adc',
-                    'forceSource': force_source,
-                    'sampledAt': sample['sampledAt'],
-                    'transportLatencyMs': 0.0,
-                    'timestampValid': False,
-                }
-                recorded_fsr_samples.append(stored_sample)
-        if stored_sample is not None:
-            append_archive_fsr_sample(stored_sample)
+            if previous and len(stream.ranges) != previous:
+                fsr_steps.interrupt(side)
+            fsr_steps.set_force_metadata(unit, force_source)
+            fsr_steps.add_sample(side, step_time, regions, force)
+            return True
 
     def fsr_receiver():
         port = int(os.getenv("FSR_UDP_PORT", "8765"))
@@ -1789,35 +1764,12 @@ def install_realtime_services(app, state):
                 packet = json.loads(raw.decode("utf-8"))
                 side = str(packet.get("side", "")).lower()
                 packet_matrix = normalize_matrix(packet.get("values", []))
-                raw_matrix = normalize_matrix(packet.get("raw_values", []))
-                packet_unit = str(packet.get("unit", "raw_adc")).strip().lower()
                 if (
                     packet.get("type") != "fsr_matrix"
                     or side not in latest_fsr
                     or not packet_matrix
                 ):
                     continue
-                if packet_unit == "newton":
-                    # FSR_Transmitter_2.py already displays/sends the verified
-                    # Newton matrix. Use the same values without a second filter.
-                    matrix = packet_matrix
-                    raw_adc_matrix = raw_matrix
-                    force_matrix, force_unit, force_source = matrix_to_newton(
-                        packet_matrix, "newton"
-                    )
-                elif raw_matrix:
-                    raw_adc_matrix = raw_matrix
-                    matrix = filter_fsr_matrix(side, raw_matrix)
-                    force_matrix, force_unit, force_source = matrix_to_newton(
-                        matrix, "raw_adc"
-                    )
-                else:
-                    raw_adc_matrix = packet_matrix if packet_unit == "raw_adc" else []
-                    matrix = filter_fsr_matrix(side, packet_matrix)
-                    force_matrix, force_unit, force_source = matrix_to_newton(
-                        matrix, packet_unit
-                    )
-                sample_regions = region_totals(force_matrix)
                 sampled_at, transport_latency_ms, timestamp_valid = packet_sample_time(
                     packet, received_at
                 )
@@ -1846,65 +1798,6 @@ def install_realtime_services(app, state):
                         if timestamp_valid else None
                     ),
                 )
-                sample = {
-                    "side": side,
-                    "deviceId": packet.get("device_id", ""),
-                    "unit": force_unit,
-                    "sourceUnit": packet_unit,
-                    "forceSource": force_source,
-                    "rows": len(matrix),
-                    "columns": len(matrix[0]),
-                    # Matrix is in source units; forceValues is always Newton.
-                    "values": matrix,
-                    "rawAdcValues": raw_adc_matrix,
-                    "forceValues": force_matrix,
-                    "regions": sample_regions,
-                    "total": matrix_total(force_matrix),
-                    "sampledAt": sampled_at,
-                    "receivedAt": received_at,
-                    "transportLatencyMs": transport_latency_ms,
-                    "timestampValid": timestamp_valid,
-                    "sequence": packet.get("sequence"),
-                    "hardwareMarker": packet.get("hardware_marker"),
-                    "source": address[0],
-                }
-                stored_sample = None
-                with fsr_lock:
-                    latest_fsr[side] = sample
-                    step_time = (
-                        max(0.0, sample["sampledAt"] - state.record_start_time)
-                        if getattr(state, "is_recording", False)
-                        else sample["sampledAt"]
-                    )
-                    fsr_steps.set_force_metadata(force_unit, force_source)
-                    fsr_steps.add_sample(
-                        side,
-                        step_time,
-                        sample_regions,
-                        force_matrix,
-                    )
-                    if getattr(state, "is_recording", False):
-                        stored_sample = {
-                            "time": max(0.0, sample["sampledAt"] - state.record_start_time),
-                            "side": side,
-                            "total": sample["total"],
-                            "regions": sample_regions,
-                            "values": sample["values"],
-                            "rawAdcValues": sample["rawAdcValues"],
-                            "forceValues": sample["forceValues"],
-                            "unit": sample["unit"],
-                            "sourceUnit": sample["sourceUnit"],
-                            "forceSource": sample["forceSource"],
-                            "sampledAt": sample["sampledAt"],
-                            "receivedAt": sample["receivedAt"],
-                            "transportLatencyMs": sample["transportLatencyMs"],
-                            "timestampValid": sample["timestampValid"],
-                            "sequence": sample["sequence"],
-                            "hardwareMarker": sample["hardwareMarker"],
-                        }
-                        recorded_fsr_samples.append(stored_sample)
-                if stored_sample is not None:
-                    append_archive_fsr_sample(stored_sample)
             except (ValueError, UnicodeDecodeError, OSError):
                 continue
 
@@ -1964,6 +1857,7 @@ def install_realtime_services(app, state):
                     refresh_serial_error_locked()
                 with fsr_serial_open_lock:
                     connection = serial.Serial(port, baudrate, timeout=0.5)
+                    connection_id = uuid.uuid4().hex
                     # Do not purge the initial LL/RR marker or the first frame.
                     # Give the Bluetooth bridge a short settling window before
                     # the other foot attempts to open its SPP channel.
@@ -1982,6 +1876,8 @@ def install_realtime_services(app, state):
                         'state': 'waiting_data',
                         'connected': True,
                         'lastConnectedAt': time.time(),
+                        'invalidLinesThisConnection': 0,
+                        'interruptedPartialFramesThisConnection': 0,
                         'reconnectOnSilence': True,
                         'stallReconnectSeconds': stall_reconnect_seconds,
                         'receiverVersion': 'auto-reconnect-v5-diagnostics',
@@ -1994,20 +1890,29 @@ def install_realtime_services(app, state):
                 print(f'[FSR] Serial receiver connected to {port} at {baudrate} baud.')
                 last_frame_at = time.monotonic()
                 stable_since = None
+                # Measure gaps between reads that yield complete frames, not
+                # between iterations processing a batch. Never bridge reconnects.
+                previous_frame_read = None
+                read_ms_since_frame = 0.0
+                empty_reads = invalid_at_frame = 0
                 while getattr(state, 'running', True):
-                    read_started = time.monotonic()
                     with fsr_serial_status_lock:
                         port_status = fsr_serial_status['portStatus'][port]
                         port_status['stage'] = 'reading'
                         port_status['lastReadStartedAt'] = time.time()
+                    read_started = time.perf_counter()
                     raw_line = read_fsr_serial_chunk(connection)
-                    read_ms = (time.monotonic() - read_started) * 1000.0
+                    read_finished = time.perf_counter()
+                    read_completed_at = clock()
+                    read_ms = (read_finished - read_started) * 1000.0
+                    read_ms_since_frame += read_ms
                     with fsr_serial_status_lock:
                         port_status = fsr_serial_status['portStatus'][port]
                         port_status['lastReadCompletedAt'] = time.time()
                         port_status['lastReadMs'] = round(read_ms, 2)
                         port_status['maxReadMs'] = max(port_status.get('maxReadMs', 0), round(read_ms, 2))
                     if not raw_line:
+                        empty_reads += 1
                         data_gap = time.monotonic() - last_frame_at
                         if data_gap >= 2.0:
                             stable_since = None
@@ -2045,10 +1950,33 @@ def install_realtime_services(app, state):
                         port_status['bytesReceived'] = int(port_status.get('bytesReceived', 0)) + len(raw_line)
                         port_status['lastByteAt'] = time.time()
                         port_status['invalidLinesThisConnection'] = parser.invalid_lines
+                        port_status['interruptedPartialFramesThisConnection'] = parser.interrupted_partial_frames
                         port_status['rawFrameCount'] = int(port_status.get('rawFrameCount', 0)) + len(frames)
                         if frames:
                             port_status['lastParsedFrameAt'] = time.time()
-                        if not frames:
+                            if len(frames) > 1:
+                                port_status['batchedFrameCount'] += len(frames)
+                            if previous_frame_read is not None:
+                                interval = read_finished - previous_frame_read
+                                if interval > FORCE_GAP + 1e-6:
+                                    # Reception latency, NOT a packet-loss count.
+                                    # Time outside read includes processing and scheduling.
+                                    port_status['frameGapCount'] += 1
+                                    port_status['lastFrameGap'] = {
+                                        'at': read_completed_at,
+                                        'gapMs': round(interval * 1000, 3),
+                                        'readMs': round(read_ms_since_frame, 3),
+                                        'outsideReadMs': round(max(
+                                            0.0, interval * 1000 - read_ms_since_frame), 3),
+                                        'emptyReads': empty_reads,
+                                        'invalidLines': parser.invalid_lines - invalid_at_frame,
+                                        'batchSize': len(frames),
+                                    }
+                            previous_frame_read = read_finished
+                            read_ms_since_frame = 0.0
+                            empty_reads = 0
+                            invalid_at_frame = parser.invalid_lines
+                        else:
                             gap = time.monotonic() - last_frame_at
                             port_status['dataGapSeconds'] = round(gap, 2)
                             if gap >= 2.0:
@@ -2074,13 +2002,15 @@ def install_realtime_services(app, state):
                         last_frame_at = now
                         if stable_since is None:
                             stable_since = now
-                        processing_started = time.monotonic()
+                        processing_started = time.perf_counter()
                         with fsr_serial_status_lock:
                             port_status = fsr_serial_status['portStatus'][port]
                             port_status['stage'] = 'processing'
                             port_status['lastProcessingStartedAt'] = time.time()
                         try:
-                            ingest_serial_fsr(side, matrix, port)
+                            accepted = ingest_serial_fsr(
+                                side, matrix, port, connection_id, read_completed_at, len(frames)
+                            )
                         except Exception as exc:
                             # A force/step/archive failure is NOT a serial
                             # failure. Preserve the port and expose lost samples.
@@ -2100,7 +2030,7 @@ def install_realtime_services(app, state):
                                 traceback.print_exc()
                             continue
                         finally:
-                            processing_ms = (time.monotonic() - processing_started) * 1000.0
+                            processing_ms = (time.perf_counter() - processing_started) * 1000.0
                             with fsr_serial_status_lock:
                                 port_status = fsr_serial_status['portStatus'][port]
                                 port_status['lastProcessingCompletedAt'] = time.time()
@@ -2110,6 +2040,7 @@ def install_realtime_services(app, state):
                             port_status = fsr_serial_status['portStatus'].setdefault(
                                 port, {}
                             )
+                            port_status['syncAcceptedCount' if accepted else 'syncExcludedCount'] += 1
                             port_status.update({
                                 'state': 'receiving',
                                 'connected': True,
@@ -2221,6 +2152,12 @@ def install_realtime_services(app, state):
                         'connected': False,
                         'side': None,
                         'frameCount': 0,
+                        'syncAcceptedCount': 0,
+                        'syncExcludedCount': 0,
+                        'batchedFrameCount': 0,
+                        'frameGapThresholdMs': FORCE_GAP * 1000,
+                        'frameGapCount': 0,
+                        'lastFrameGap': None,
                         'lastFrameAt': None,
                         'dataGapSeconds': None,
                         'reconnectCount': 0,
@@ -2306,7 +2243,7 @@ def install_realtime_services(app, state):
             # fifteen identical frames) and made replay look frozen.
             target_count = max(
                 1,
-                int(max(0.0, time.time() - started_at) * archive_recording_fps) + 1,
+                int(max(0.0, clock() - started_at) * archive_recording_fps) + 1,
             )
             frames = {}
             sequences = {}
@@ -2315,11 +2252,13 @@ def install_realtime_services(app, state):
             with state.frame_lock_0:
                 # Source archives are immutable raw evidence. Skeletons,
                 # angles and charts are derived again from these pixels.
+                # Published arrays are not mutated; retain their references so
+                # cadence/sequence checks do not copy HD pixels on every poll.
                 frontal = getattr(state, "latest_raw_frame_0", None)
                 if frontal is None:
                     frontal = getattr(state, "latest_frame_0", None)
                 if frontal is not None:
-                    frames["frontal"] = frontal.copy()
+                    frames["frontal"] = frontal
                     sequences["frontal"] = int(
                         getattr(state, "latest_capture_sequence_0", 0)
                         or getattr(state, "latest_frame_0_ns", 0)
@@ -2336,7 +2275,7 @@ def install_realtime_services(app, state):
                 if sagittal is None:
                     sagittal = getattr(state, "latest_frame_1", None)
                 if sagittal is not None:
-                    frames["sagittal"] = sagittal.copy()
+                    frames["sagittal"] = sagittal
                     sequences["sagittal"] = int(
                         getattr(state, "latest_capture_sequence_1", 0)
                         or getattr(state, "latest_frame_1_ns", 0)
@@ -2349,7 +2288,7 @@ def install_realtime_services(app, state):
                         getattr(state, "latest_frame_1_ns", 0) or 0
                     )
                     if getattr(state, "SINGLE_CAMERA_MODE", False):
-                        frames["frontal"] = sagittal.copy()
+                        frames["frontal"] = sagittal
                         sequences["frontal"] = sequences["sagittal"]
                         captured_times["frontal"] = captured_times["sagittal"]
                         captured_ns["frontal"] = captured_ns["sagittal"]
@@ -2369,7 +2308,7 @@ def install_realtime_services(app, state):
                     captured_ns.get("sagittal"), captured_ns.get("frontal")
                 )
             with lock:
-                if archive_active:
+                if archive_active and archive_started_at == started_at:
                     for view, writer in writers.items():
                         frame = frames.get(view)
                         sequence = sequences.get(view)
@@ -2378,6 +2317,11 @@ def install_realtime_services(app, state):
                         if archive_frame_counts[view] >= target_count:
                             continue
                         if archive_last_sequences[view] == sequence:
+                            continue
+                        captured_at = float(captured_times.get(view) or 0.0)
+                        relative = round(captured_at - started_at, 6)
+                        archive_last_sequences[view] = sequence
+                        if not camera_streams[view].accept(relative):
                             continue
                         encoded_frame = prepare_archive_frame(
                             frame,
@@ -2399,7 +2343,6 @@ def install_realtime_services(app, state):
                             ),
                         )
                         archive_frame_counts[view] += 1
-                        archive_last_sequences[view] = sequence
                         if (
                             archive_timeline_stream is None
                             and archive_timeline_path_pending is not None
@@ -2412,18 +2355,13 @@ def install_realtime_services(app, state):
                                 )
                             )
                         if archive_timeline_stream is not None:
-                            captured_at = float(
-                                captured_times.get(view) or time.time()
-                            )
                             timeline_item = {
                                 "schemaVersion": 1,
                                 "view": view,
                                 "frameIndex": frame_index,
                                 "sequence": sequence,
-                                "time": round(
-                                    max(0.0, captured_at - started_at),
-                                    6,
-                                ),
+                                "time": relative,
+                                "clock": "host_read_completion",
                                 "capturedAt": captured_at,
                                 "capturedNs": int(captured_ns.get(view) or 0),
                             }
@@ -2478,13 +2416,10 @@ def install_realtime_services(app, state):
                     sample = json.loads(line)
                 except (json.JSONDecodeError, TypeError):
                     continue
-                if (
-                    isinstance(sample, dict)
-                    and sample.get("side") in ("left", "right")
-                    and np.isfinite(float(sample.get("time", float("nan"))))
-                ):
+                if isinstance(sample, dict) and sample.get("side") in ("left", "right"):
                     samples.append(sample)
-        return sorted(samples, key=lambda sample: float(sample["time"]))
+        # Validate in acquisition order, before sorting the merged tracks.
+        return samples
 
     def archive_for_video(session_id, video_id):
         conn = get_db_connection()
@@ -2512,14 +2447,43 @@ def install_realtime_services(app, state):
                     view = str(item.get("view", ""))
                     frame_index = int(item.get("frameIndex"))
                     relative_time = float(item.get("time"))
-                except (json.JSONDecodeError, TypeError, ValueError):
+                except (json.JSONDecodeError, TypeError, ValueError, AttributeError, OverflowError):
                     continue
                 if view not in result or frame_index < 0 or not np.isfinite(relative_time):
                     continue
-                result[view].append((frame_index, max(0.0, relative_time)))
-        for view in result:
-            result[view].sort(key=lambda item: item[0])
+                result[view].append((frame_index, relative_time))
         return result
+
+    @lru_cache(maxsize=16)
+    def cached_frame_index(session_id, archive_id, modified_ns, size):
+        entries = load_archive_frame_timeline(session_id, archive_id)
+        # Retain capture order for duplicate/rollback diagnostics. Seek only
+        # across strictly increasing observations, preserving true frame indices.
+        raw = {v: tuple((t, i) for i, t in items) for v, items in entries.items()}
+        ordered = {v: tuple((t, i) for i, t in valid_frames(items)) for v, items in entries.items()}
+        return raw, ordered
+
+    def frame_index(session_id, archive, *, raw=True):
+        path = archive_timeline_path(session_id, archive["id"])
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return {}
+        tracks = cached_frame_index(session_id, archive["id"], stat.st_mtime_ns, stat.st_size)
+        return tracks[0 if raw else 1]
+
+    def nearest_frame(timeline, timestamp):
+        pos = bisect_left(timeline, (timestamp, -1))
+        neighbors = timeline[max(0, pos - 1):pos + 1]
+        return min(neighbors, key=lambda item: abs(item[0] - timestamp), default=None)
+
+    def seek_recording(capture, frame_times, start, media_start):
+        if frame_times:
+            index = next((i for i, t in enumerate(frame_times)
+                          if t is not None and t >= start), len(frame_times))
+            capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+        else:
+            capture.set(cv2.CAP_PROP_POS_MSEC, media_start * 1000.0)
 
     def video_frame_times(session_id, video_id):
         archive = archive_for_video(session_id, video_id)
@@ -2530,15 +2494,11 @@ def install_realtime_services(app, state):
             if archive["frontal_video_id"] == video_id
             else "sagittal"
         )
-        entries = load_archive_frame_timeline(
-            session_id,
-            archive["id"],
-        )[view]
+        entries = frame_index(session_id, archive, raw=False).get(view, ())
         if not entries:
             return []
-        maximum = max(index for index, _ in entries)
-        times = [None] * (maximum + 1)
-        for index, relative_time in entries:
+        times = [None] * (entries[-1][1] + 1)
+        for relative_time, index in entries:
             times[index] = relative_time
         return times
 
@@ -2802,20 +2762,20 @@ def install_realtime_services(app, state):
         conn.close()
         return allowed
 
-    def latest_archive_for_session(session_id):
+    def only_archive_for_session(session_id):
+        # Old clients may omit the archive ID. Only one possible source is safe;
+        # two recordings can share both session and timestamp.
         conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            """SELECT * FROM recording_archives
-               WHERE session_id = ?
-               ORDER BY started_at DESC
-               LIMIT 1""",
-            (session_id,),
-        )
-        row = cursor.fetchone()
-        result = dict(row) if row is not None else None
-        conn.close()
-        return result
+        try:
+            rows = conn.execute(
+                "SELECT * FROM recording_archives WHERE session_id = ? LIMIT 2",
+                (session_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        if len(rows) > 1:
+            raise HTTPException(status_code=409, detail="Chọn đúng lượt ghi trước khi tạo đoạn.")
+        return dict(rows[0]) if rows else None
 
     def finish_archive(status="complete"):
         nonlocal archive_active, writers, archive_recording_fps
@@ -2824,9 +2784,11 @@ def install_realtime_services(app, state):
         with lock:
             was_active = archive_active
             archive_active = False
+            stopped_at = clock()
             closing = list(writers.values())
             writers = {"frontal": None, "sagittal": None}
             current_archive_id = archive_id
+            details = getattr(state, "capture_details", {})
             current_session_id = archive_session_id
             current_started_at = archive_started_at
             counts = dict(archive_frame_counts)
@@ -2836,10 +2798,16 @@ def install_realtime_services(app, state):
             closing_timeline_stream = archive_timeline_stream
             archive_timeline_stream = None
             archive_timeline_path_pending = None
+            with fsr_lock:
+                finalize_pose = getattr(state, "finalize_camera_pose_recording", None)
+                if was_active and callable(finalize_pose):
+                    finalize_pose()
+                state.is_recording = False
+                fsr_steps.reset(keep_baseline=True)
+                force_streams.update(left=Stream(), right=Stream())
         for writer in closing:
             if writer is not None:
                 writer.release()
-        state.is_recording = False
         with archive_fsr_lock:
             closing_fsr_stream = archive_fsr_stream
             archive_fsr_stream = None
@@ -2852,7 +2820,7 @@ def install_realtime_services(app, state):
             closing_timeline_stream.flush()
             closing_timeline_stream.close()
         duration = (
-            max(0.0, time.time() - current_started_at)
+            max(0.0, stopped_at - current_started_at)
             if current_started_at > 0
             else 0.0
         )
@@ -2927,6 +2895,10 @@ def install_realtime_services(app, state):
                 "anthropometry": context,
                 "algorithmVersionAtCapture": ANALYSIS_ALGORITHM_VERSION,
             }
+            if details.get("archiveId") == current_archive_id:
+                for field in ("exercise", "assistiveDevice"):
+                    if details.get(field):
+                        manifest[field] = details[field]
             temporary_manifest = manifest_path.with_suffix(".json.tmp")
             temporary_manifest.write_text(
                 json.dumps(
@@ -2969,7 +2941,8 @@ def install_realtime_services(app, state):
             },
         }
 
-    threading.Thread(target=fsr_receiver, daemon=True, name="fsr-udp").start()
+    if os.getenv("FSR_DIAGNOSTIC_UDP") == "1":
+        threading.Thread(target=fsr_receiver, daemon=True, name="fsr-udp").start()
     threading.Thread(target=archive_loop, daemon=True, name="camera-archive").start()
     threading.Thread(
         target=recover_interrupted_archives,
@@ -2977,9 +2950,58 @@ def install_realtime_services(app, state):
         name="archive-recovery",
     ).start()
 
+    @app.get("/fsr/calibration")
+    def get_fsr_calibration(session_id: str):
+        profiles = profile_catalog()
+        result = {}
+        with fsr_lock:
+            now = clock()
+            for side, setup in web_calibration.items():
+                sample = latest_fsr[side] or {}
+                connected = now - sample.get("receivedAt", 0) < 2
+                same_session = sample.get("zeroSessionId") in (None, session_id)
+                result[side] = dict(
+                    connected=connected, ready=setup.ready(now), version=setup.version, stream=setup.stream,
+                    device=sample.get("deviceId"),
+                    zero=connected and same_session and sample.get("zeroApplied") is True,
+                    profile=sample.get("calibrationId") if same_session else None,
+                    calibratedCells=len(sample.get("calibratedCells") or []) if same_session else 0,
+                    profileStatus=sample.get("calibrationStatus") if same_session else None,
+                    sourceUnit=sample.get("sourceUnit"), timestampValid=sample.get("timestampValid") is True,
+                    webSource=setup.source is not None)
+        return {"feet": result, "recording": bool(getattr(state, "is_recording", False)),
+                "profiles": [{"key": key, "id": p["id"], "side": p["side"], "status": p.get("status")}
+                             for key,p in profiles.items()]}
+
+    @app.post("/fsr/calibration/{side}")
+    def capture_fsr_calibration(side: str, body: dict):
+        session = body.get("sessionId")
+        if side not in web_calibration or not isinstance(session, str) or not session:
+            raise HTTPException(422, "Chọn phiên và bên chân trước khi lấy zero.")
+        with closing(get_db_connection()) as conn:
+            if not conn.execute("SELECT 1 FROM sessions WHERE id=?", (session,)).fetchone():
+                raise HTTPException(404, "Không tìm thấy phiên đo.")
+        selected = body.get("profile")
+        profile = None
+        if selected is not None:
+            profile = profile_catalog().get(selected) if isinstance(selected, str) else None
+            if not profile or profile["side"] != side:
+                raise HTTPException(422, "Hồ sơ không thuộc bên chân đã chọn.")
+        with fsr_lock:
+            if getattr(state, "is_recording", False):
+                raise HTTPException(409, "Đang ghi dữ liệu. Lấy zero trước lượt ghi.")
+            try:
+                web_calibration[side].capture(clock(), session, body.get("version"), profile)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        return {"accepted": True}
+
     @app.post("/fsr/connect")
     def connect_fsr_hardware():
         """Discover both outgoing Bluetooth ports and connect them in-process."""
+        if not fsr_serial_status['enabled']:
+            return {"status": "disabled", "serialStatus": serial_status_snapshot(),
+                    "message": "Kết nối COM đang tắt. Bật FSR_SERIAL_AUTO rồi khởi động lại backend."}
         status = start_fsr_serial_workers(force_rescan=True)
         return {
             "status": "connecting" if status.get("ports") else "not_found",
@@ -2999,19 +3021,21 @@ def install_realtime_services(app, state):
     @app.get("/fsr/latest")
     def get_latest_fsr():
         start_fsr_serial_workers()
-        now = time.time()
+        now = clock()
         with fsr_lock:
             result = {
                 side: (dict(value) if value else None)
                 for side, value in latest_fsr.items()
             }
             step_snapshot = fsr_steps.snapshot(
+                pairs=complete_pairs(fsr_steps.all_pairs(), live_ranges()),
                 healthy_leg=getattr(state, "healthy_leg", "LEFT"),
                 prosthetic_leg=getattr(state, "prosthetic_leg", "RIGHT"),
             )
         for value in result.values():
             if value is not None:
                 value["connected"] = now - value["receivedAt"] < 2.0
+                value["freshForDisplay"] = 0 <= now - value["receivedAt"] <= FORCE_GAP
         return {
             **result,
             'serialStatus': serial_status_snapshot(),
@@ -3030,6 +3054,7 @@ def install_realtime_services(app, state):
         with fsr_lock:
             fsr_steps.set_window_size(window)
             return fsr_steps.snapshot(
+                pairs=complete_pairs(fsr_steps.all_pairs(), live_ranges()),
                 healthy_leg=getattr(state, "healthy_leg", "LEFT"),
                 prosthetic_leg=getattr(state, "prosthetic_leg", "RIGHT"),
             )
@@ -3353,7 +3378,9 @@ def install_realtime_services(app, state):
             "cameraRequestedFps": getattr(state, "CAMERA_REQUEST_FPS", None),
             "poseInputWidth": getattr(state, "POSE_INPUT_WIDTH", None),
             "poseTargetFps": getattr(state, "POSE_TARGET_FPS", None),
+            "poseModel": getattr(state, "POSE_MODEL_NAME", None),
             "poseModelComplexity": getattr(state, "POSE_MODEL_COMPLEXITY", None),
+            "poseGraphThreads": getattr(state, "POSE_GRAPH_THREADS", None),
             "previewWidth": getattr(state, "STREAM_MAX_WIDTH", None),
             "previewTargetFps": getattr(state, "STREAM_TARGET_FPS", None),
             "previewJpegQuality": getattr(state, "STREAM_JPEG_QUALITY", None),
@@ -3388,7 +3415,7 @@ def install_realtime_services(app, state):
             },
             "fsr": {
                 "observedTransports": observed_transports,
-                "udpPort": int(os.getenv("FSR_UDP_PORT", "8765")),
+                "udpPort": int(os.getenv("FSR_UDP_PORT", "8765")) if os.getenv("FSR_DIAGNOSTIC_UDP") == "1" else None,
                 "serialMode": serial_snapshot.get("mode"),
                 "serialConfiguredPorts": serial_snapshot.get("ports", []),
                 "serialConnectedPorts": serial_snapshot.get(
@@ -3398,8 +3425,16 @@ def install_realtime_services(app, state):
                 "serialBaudrate": fsr_baudrate,
             },
             "previewMeasurement": {
-                "rateMeaning": "successful_encode_operations_across_connected_clients",
-                "runWithOneClientPerViewForPerPreviewFps": True,
+                "rateMeaning": "unique_successful_encodes_per_physical_stream",
+                "cameraIndexMeaning": "physical_slot_before_role_swap",
+                "runWithOneClientPerViewForPerPreviewFps": False,
+                "browserPaintLatencyMeasured": False,
+                "cacheCounterWindow": "since_backend_start",
+                "jpegCache": (
+                    state.preview_jpeg_cache.snapshot()
+                    if getattr(state, "preview_jpeg_cache", None) is not None
+                    else None
+                ),
             },
         }
         return report
@@ -3418,7 +3453,13 @@ def install_realtime_services(app, state):
 
     @app.get("/camera-status")
     def get_camera_status():
-        now = time.time()
+        now = clock()
+        with fsr_lock:
+            recording_now = bool(getattr(state, "is_recording", False))
+            elapsed = now - state.record_start_time if recording_now else now
+            live_sync = {side: stream.status(elapsed) for side, stream in force_streams.items()}
+            if recording_now and "sagittal" in camera_streams:
+                live_sync["camera"] = camera_streams["sagittal"].status(elapsed)
         capture_fps_0 = recent_fps(getattr(state, "capture_times_0", []))
         capture_fps_1 = recent_fps(getattr(state, "capture_times_1", []))
         pose_fps_0 = recent_fps(getattr(state, "pose_times_0", []))
@@ -3525,6 +3566,7 @@ def install_realtime_services(app, state):
                 "workersStarted": bool(getattr(state, "camera_workers_started", False)),
             },
             "posePipeline": {
+                "model": getattr(state, "POSE_MODEL_NAME", None),
                 "inputWidth": getattr(state, "POSE_INPUT_WIDTH", None),
                 "reacquireInputWidth": getattr(
                     state, "POSE_REACQUIRE_INPUT_WIDTH", None
@@ -3534,6 +3576,7 @@ def install_realtime_services(app, state):
                 ),
                 "targetFps": getattr(state, "POSE_TARGET_FPS", None),
                 "modelComplexity": getattr(state, "POSE_MODEL_COMPLEXITY", None),
+                "graphThreads": getattr(state, "POSE_GRAPH_THREADS", None),
                 "minDetectionConfidence": getattr(
                     state, "POSE_DETECTION_CONFIDENCE", None
                 ),
@@ -3559,6 +3602,7 @@ def install_realtime_services(app, state):
                     if getattr(state, "is_recording", False) else 0.0
                 ),
                 "sessionId": getattr(state, "active_session_id", ""),
+                "archiveId": archive_id if archive_active else None,
             },
             "camera0": {
                 "connected": camera_0,
@@ -3593,6 +3637,7 @@ def install_realtime_services(app, state):
                 "imageQuality": health_1,
             },
             "synchronization": sync_status,
+            "cameraFsrSync": live_sync,
             "stereoCalibration": calibration_status,
         }
 
@@ -3775,6 +3820,8 @@ def install_realtime_services(app, state):
         healthy: str = Query("LEFT", pattern="^(LEFT|RIGHT)$"),
         prosthetic: str = Query("RIGHT", pattern="^(LEFT|RIGHT)$"),
         require_fsr: bool = False,
+        exercise: str = "",
+        assistive_device: str = "",
     ):
         nonlocal archive_active, writers, video_ids
         nonlocal archive_id, archive_session_id, archive_started_at
@@ -3800,7 +3847,7 @@ def install_realtime_services(app, state):
                 raise HTTPException(status_code=404, detail="Không tìm thấy phiên đo.")
         finally:
             conn.close()
-        now = time.time()
+        now = clock()
         with fsr_lock:
             fsr_preflight = {
                 side: (dict(value) if value else None)
@@ -3820,7 +3867,7 @@ def install_realtime_services(app, state):
         invalid_fsr_timestamps = [
             side for side in ("left", "right")
             if fsr_connected.get(side, False)
-            and not fsr_preflight[side].get("timestampValid", False)
+            and not usable_phase_clock(fsr_preflight[side])
         ]
         camera_0_ready = (
             now - float(getattr(state, "latest_frame_0_at", 0.0) or 0.0) < 2.0
@@ -4099,7 +4146,6 @@ def install_realtime_services(app, state):
                 pass
             raise HTTPException(status_code=500, detail="Cannot create camera archive files.")
 
-        started_at = time.time()
         started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         conn = get_db_connection()
         try:
@@ -4145,10 +4191,11 @@ def install_realtime_services(app, state):
         ):
             setattr(state, name, [])
         warm_start_sample = None
+        before_reset = clock()
         with state.live_gait_lock:
             if state.live_gait_samples:
                 candidate = dict(state.live_gait_samples[-1])
-                candidate_age = started_at - float(candidate.get("time", 0.0))
+                candidate_age = before_reset - float(candidate.get("time", 0.0))
                 required_values = (
                     "left_knee", "right_knee", "left_ankle", "right_ankle",
                     "pelvic_tilt", "trunk_tilt", "left_hip", "right_hip",
@@ -4162,33 +4209,12 @@ def install_realtime_services(app, state):
                     and values_are_finite
                     and target_leg_sample_reliable(candidate.get("poseQuality", {}))
                 ):
-                    # Quiet standing at the instant recording starts is a
-                    # legitimate first knee-extension event. Seeding it removes
-                    # one whole warm-up stride from the realtime detector.
-                    candidate["time"] = started_at
+                    # Preserve context for the live detector only. Never manufacture
+                    # a camera sample at t=0 from a pre-recording pose.
                     warm_start_sample = candidate
             state.live_gait_samples.clear()
             if warm_start_sample is not None:
                 state.live_gait_samples.append(warm_start_sample)
-        if warm_start_sample is not None:
-            state.recorded_timestamps.append(0.0)
-            state.recorded_left_knee.append(float(warm_start_sample["left_knee"]))
-            state.recorded_right_knee.append(float(warm_start_sample["right_knee"]))
-            state.recorded_left_ankle.append(float(warm_start_sample["left_ankle"]))
-            state.recorded_right_ankle.append(float(warm_start_sample["right_ankle"]))
-            state.recorded_pelvic_tilt.append(float(warm_start_sample["pelvic_tilt"]))
-            state.recorded_trunk_tilt.append(float(warm_start_sample["trunk_tilt"]))
-            state.recorded_left_hip.append(float(warm_start_sample["left_hip"]))
-            state.recorded_right_hip.append(float(warm_start_sample["right_hip"]))
-            state.recorded_frontal_trunk_lean.append(
-                float(warm_start_sample.get("frontal_trunk_lean", float("nan")))
-            )
-            state.recorded_pose_quality.append(
-                dict(warm_start_sample.get("poseQuality", {}))
-            )
-            state.recorded_foot_tracking.append(
-                dict(warm_start_sample.get("footTracking", {}))
-            )
         synchronizer = getattr(state, "camera_synchronizer", None)
         if synchronizer is not None:
             synchronizer.reset()
@@ -4197,11 +4223,12 @@ def install_realtime_services(app, state):
         state.active_scan_type = "segment"
         state.healthy_leg = healthy
         state.prosthetic_leg = prosthetic
+        state.capture_details = {
+            "archiveId": new_archive_id,
+            "exercise": exercise.strip()[:80],
+            "assistiveDevice": assistive_device.strip()[:80],
+        }
         state.record_duration = 24 * 60 * 60
-        state.record_start_time = started_at
-        with fsr_lock:
-            recorded_fsr_samples.clear()
-            fsr_steps.reset(keep_baseline=True)
         with archive_fsr_lock:
             archive_fsr_stream = None
             archive_fsr_pending_path = fsr_path
@@ -4212,7 +4239,8 @@ def install_realtime_services(app, state):
             video_ids = new_ids
             archive_id = new_archive_id
             archive_session_id = session_id
-            archive_started_at = started_at
+            archive_started_at = clock()
+            camera_streams.update(frontal=Stream(CAMERA_GAP), sagittal=Stream(CAMERA_GAP))
             archive_frame_counts = {"frontal": 0, "sagittal": 0}
             archive_last_sequences = {"frontal": None, "sagittal": None}
             archive_recording_fps = new_recording_fps
@@ -4220,8 +4248,13 @@ def install_realtime_services(app, state):
             archive_timeline_stream = None
             archive_timeline_path_pending = timeline_path
             archive_timeline_last_flush = time.monotonic()
-            archive_active = True
-        state.is_recording = True
+            with fsr_lock:
+                state.record_start_time = archive_started_at
+                recorded_fsr_samples.clear()
+                force_streams.update(left=Stream(), right=Stream())
+                fsr_steps.reset(keep_baseline=True)
+                state.is_recording = True
+                archive_active = True
         return {
             "status": "started",
             "archiveId": new_archive_id,
@@ -4253,6 +4286,15 @@ def install_realtime_services(app, state):
             for side in ("left", "right")
         }
         result["fsrFrameCounts"] = fsr_side_counts
+        _, _, sync = synchronize(
+            fsr_samples, frame_index(archive_session_id, {"id": result["archiveId"]}),
+            0.0, result["durationSec"])
+        result["cameraFsrSync"] = sync
+        if fsr_samples and (sync["coverage"] < 0.95 or sync["missingTailSec"] > FORCE_GAP):
+            warnings.append(
+                f'Camera và hai lót có dữ liệu chung trong {sync["coveredSec"]:.2f}/'
+                f'{result["durationSec"]:.2f} s. Chỉ dùng các đoạn liên tục để đối chiếu.')
+
         minimum_fsr_samples = max(5, int(float(result["durationSec"]) * 5.0))
         weak_fsr_sides = [
             "trái" if side == "left" else "phải"
@@ -4313,7 +4355,11 @@ def install_realtime_services(app, state):
         end_t = float(data.get("endOffsetSec", 0.0))
         if end_t - start_t < 0.5:
             raise HTTPException(status_code=422, detail="Analysis clip must be at least 0.5 seconds.")
-        requested_archive_id = str(data.get("archiveId", "")).strip()
+        requested_archive_id = str(data.get("archiveId") or "").strip()
+        if not requested_archive_id:
+            with lock:
+                if archive_active and archive_session_id == session_id:
+                    requested_archive_id = archive_id
         if requested_archive_id:
             conn = get_db_connection()
             try:
@@ -4326,7 +4372,7 @@ def install_realtime_services(app, state):
             finally:
                 conn.close()
         else:
-            archive = latest_archive_for_session(session_id)
+            archive = only_archive_for_session(session_id)
         if archive is None:
             raise HTTPException(
                 status_code=409,
@@ -4339,7 +4385,7 @@ def install_realtime_services(app, state):
                 and archive_id == archive["id"]
             )
         available_duration = (
-            max(0.0, time.time() - archive_started_at)
+            max(0.0, clock() - archive_started_at)
             if current_is_active
             else float(archive.get("duration_sec") or 0.0)
         )
@@ -4353,6 +4399,8 @@ def install_realtime_services(app, state):
         analysis_status = "ready"
         analysis_message = ""
         try:
+            if archive_id != archive["id"]:
+                raise ValueError("Đọc dữ liệu từ đúng bản ghi đã lưu.")
             values = analyze_cropped_segment(
                 start_t, end_t, state.recorded_timestamps,
                 state.recorded_left_knee, state.recorded_right_knee,
@@ -4393,11 +4441,14 @@ def install_realtime_services(app, state):
                 start_t,
                 end_t,
                 session_id=session_id,
+                stored_archive_id=archive["id"],
                 reprocess_raw=True,
             )
         except Exception:
             fsr_analysis = {"unit": "N_estimated", "regions": {}, "pairs": [], "peakForePairs": []}
         try:
+            if archive_id != archive["id"]:
+                raise ValueError("Read pose from saved recording")
             gait_analysis = build_live_gait(
                 window_size=0,
                 recorded_range=(start_t, end_t),
@@ -4451,6 +4502,7 @@ def install_realtime_services(app, state):
             },
         )
         gait_analysis["algorithmVersion"] = ANALYSIS_ALGORITHM_VERSION
+        gait_analysis["analysisStatus"] = analysis_status
         gait_analysis["analysisRevision"] = 1
         gait_analysis["analyzedAt"] = recorded_at
         fsr_analysis["algorithmVersion"] = ANALYSIS_ALGORITHM_VERSION
@@ -4587,6 +4639,7 @@ def install_realtime_services(app, state):
                 float(row["start_offset_sec"]),
                 float(row["end_offset_sec"]),
                 session_id=row["session_id"],
+                stored_archive_id=archive["id"],
                 reprocess_raw=True,
             )
         else:
@@ -4811,6 +4864,136 @@ def install_realtime_services(app, state):
             "views": views,
         })
 
+    def regional_recording(scan_id):
+        with closing(get_db_connection()) as conn:
+            row = conn.execute("""SELECT sc.session_id, sg.start_offset_sec, sg.end_offset_sec,
+                sg.video_path FROM scans sc JOIN segments sg ON sg.id=sc.segment_id
+                WHERE sc.id=?""", (scan_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Không tìm thấy đoạn đo.")
+        archive = None
+        try:
+            videos = json.loads(row["video_path"] or "{}")
+        except (TypeError, ValueError):
+            videos = {}
+        for video in videos.values() if isinstance(videos, dict) else ():
+            if video:
+                archive = archive_for_video(row["session_id"], video)
+                if archive is not None:
+                    break
+        return row, archive
+
+    def regional_sync(samples, frames, start, end, review=None):
+        clean, _, sync = synchronize(samples, frames, start, end)
+        if review and review.get("compensateDelay") is True:
+            if any(sync[s]["sourceChanges"] for s in ("left", "right")):
+                raise ValueError("Lót hoặc cấu hình đã thay đổi. Chọn đoạn cùng một cấu hình.")
+            raw = frames.get(sync["cameraView"], ())
+            timeline = tuple((t, i) for i, t in valid_frames((i, t) for t, i in raw))
+            marks = {}
+            for side in ("left", "right"):
+                times = review.get("syncMarks", {}).get(side)
+                if not isinstance(times, list) or not 3 <= len(times) <= 500:
+                    raise ValueError("Chọn ít nhất 3 lần chạm cho mỗi chân.")
+                marks[side] = set()
+                for t in times:
+                    if type(t) not in (float, int) or not start <= t <= end:
+                        raise ValueError("Mốc chạm phải nằm trong đoạn video.")
+                    nearest = nearest_frame(timeline, t)
+                    if not nearest or abs(nearest[0] - t) > CAMERA_GAP / 2:
+                        raise ValueError("Mốc chạm quá xa khung hình gốc.")
+                    marks[side].add(nearest[0])
+            pipeline = detect_force_steps(reprocess_fsr_samples(clean))
+            offsets, evidence = contact_offsets(marks, pipeline.contact_events())
+            clean, _, sync = synchronize(samples, frames, start, end, offsets)
+            if any(sync[s]["sourceChanges"] for s in ("left", "right")):
+                raise ValueError("Sau bù trễ, đoạn có thay đổi cấu hình lót. Chọn đoạn ngắn hơn.")
+            sync["contactAlignment"] = evidence
+        return clean, sync
+
+    @lru_cache(maxsize=32)
+    def cached_sync_info(session_id, archive_id, start, end, fsr_key, timeline_key):
+        samples = load_archive_fsr_samples(session_id, archive_id)
+        frames = frame_index(session_id, {"id": archive_id})
+        clean, sync = regional_sync(samples, frames, start, end)
+        return {"readiness": recording_readiness(clean, start, end),
+                "cameraTimesAvailable": bool(sync["cameraView"]), "cameraFsrSync": sync}
+
+    @app.get("/scans/{scan_id}/regional-fsi")
+    def get_regional_fsi(scan_id: str):
+        row, archive = regional_recording(scan_id)
+        with closing(get_db_connection()) as conn:
+            saved = conn.execute("SELECT * FROM regional_fsi_reviews WHERE scan_id=?", (scan_id,)).fetchone()
+        if saved:
+            previous = {**json.loads(saved["payload"]), "revision": saved["revision"]}
+            if "cameraFsrSync" in previous:
+                return previous
+        path = archive_fsr_path(row["session_id"], archive["id"]) if archive is not None else None
+        start, end = row["start_offset_sec"], row["end_offset_sec"]
+        available = path is not None and path.is_file() and path.stat().st_size > 0
+        result = {"revision": 0, "available": available, "start": start, "end": end}
+        if available:
+            timeline = archive_timeline_path(row["session_id"], archive["id"])
+            def file_key(file):
+                if file.is_file():
+                    stat = file.stat()
+                    return stat.st_mtime_ns, stat.st_size
+                return None
+            result.update(cached_sync_info(row["session_id"], archive["id"], start, end,
+                                           file_key(path), file_key(timeline)))
+        if saved:
+            return {**result, **previous, "needsSyncReview": True}
+        return result
+
+    @app.post("/scans/{scan_id}/camera-fsr-sync")
+    def preview_camera_fsr_sync(scan_id: str, body: dict):
+        row, archive = regional_recording(scan_id)
+        if archive is None:
+            raise HTTPException(422, "Thiếu bản ghi nguồn.")
+        frames = frame_index(row["session_id"], archive)
+        samples = load_archive_fsr_samples(row["session_id"], archive["id"])
+        try:
+            _, report = regional_sync(
+                samples, frames, float(row["start_offset_sec"]), float(row["end_offset_sec"]),
+                {"compensateDelay": True, "syncMarks": body.get("syncMarks")})
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return report
+
+    @app.put("/scans/{scan_id}/regional-fsi")
+    def save_regional_fsi(scan_id: str, review: dict):
+        row, archive = regional_recording(scan_id)
+        if archive is None:
+            raise HTTPException(422, "Đoạn này thiếu bản ghi nguồn.")
+        start, end = float(row["start_offset_sec"]), float(row["end_offset_sec"])
+        frames = frame_index(row["session_id"], archive)
+        if not any(frames.values()):
+            raise HTTPException(422, "Thiếu mốc khung hình gốc để đối chiếu sự kiện.")
+        samples = load_archive_fsr_samples(row["session_id"], archive["id"])
+        try:
+            clean, sync = regional_sync(samples, frames, start, end, review)
+            result = compare_regional_fsi(clean, review, start, end, ranges=sync["ranges"])
+            if result["excludedPairs"] == len(review["pairs"]):
+                raise ValueError("Không có cặp bước đủ camera và FSR. Chọn lại trong dải đủ dữ liệu.")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        payload = {"available": True, "review": review, **result, "start": start, "end": end,
+                   "cameraFsrSync": sync}
+        profiles = {side: sorted({str(sample["calibrationId"]) for sample in clean
+                                  if sample.get("side") == side and sample.get("calibrationId")
+                                  and start <= sample.get("time", -1) <= end})
+                    for side in ("left", "right")}
+        payload["calibrationSources"] = profiles
+        revision = review.get("revision", 0)
+        with closing(get_db_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT revision FROM regional_fsi_reviews WHERE scan_id=?", (scan_id,)).fetchone()
+            if (existing["revision"] if existing else 0) != revision:
+                raise HTTPException(409, "Bản đánh dấu đã thay đổi. Tải lại trước khi lưu.")
+            conn.execute("INSERT OR REPLACE INTO regional_fsi_reviews VALUES (?, ?, ?)",
+                         (scan_id, revision+1, json.dumps(payload, allow_nan=False)))
+        return {**payload, "revision": revision+1}
+
     @app.get("/scans/{scan_id}/fsr-analysis")
     def get_fsr_analysis(scan_id: str, window: int = 7, demo60: bool = False):
         if window not in VALID_WINDOWS:
@@ -4847,7 +5030,8 @@ def install_realtime_services(app, state):
                 )
                 result["replayFrames"] = data.get("replayFrames", [])
                 result['needsReanalysis'] = (
-                    data.get('curveProcessing', {}).get('smoothing') != 'none'
+                    'ranges' not in (data.get('synchronization') or {})
+                    or data.get('curveProcessing', {}).get('smoothing') != 'none'
                     or data.get('pairingMethod') != 'adjacent_opposite_contacts_no_skipped_side'
                 )
                 if result['needsReanalysis']:
@@ -4855,6 +5039,7 @@ def install_realtime_services(app, state):
                 result["replaySampleRateHz"] = data.get("replaySampleRateHz", 15)
                 for name in (
                     "synchronization",
+                    "denoising",
                     "incompleteSteps",
                     "contactEvents",
                     "reprocessedFromRawAdc",
@@ -4871,6 +5056,17 @@ def install_realtime_services(app, state):
             return finite_json(data)
         except (json.JSONDecodeError, TypeError, ValueError):
             return {"unit": "N_estimated", "regions": {}, "peakForePairs": []}
+    @app.get("/scans/{scan_id}/foot-clearance")
+    def get_foot_clearance(scan_id: str):
+        conn = get_db_connection()
+        try:
+            row = conn.execute(
+                "SELECT data_json FROM gait_cycle_analyses WHERE scan_id = ?", (scan_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        return mean_peak_clearance_cm(json.loads(row["data_json"]) if row else None)
+
     @app.get("/scans/{scan_id}/gait-analysis")
     def get_gait_analysis(scan_id: str, window: int = 7):
         if window not in VALID_WINDOWS:
@@ -4912,9 +5108,12 @@ def install_realtime_services(app, state):
                     "cameraSynchronization",
                     "cycleDetection",
                     "videoPoseAnalysis",
+                    "angleTimeline",
+                    "denoising",
                     "footClearanceCalibration",
                     "algorithmVersion",
                     "analysisRevision",
+                    "analysisStatus",
                     "analyzedAt",
                 ):
                     if name in data:
@@ -4929,6 +5128,15 @@ def install_realtime_services(app, state):
         cursor = conn.cursor()
         cursor.execute(
             """SELECT sc.id AS scan_id, sc.label, sc.scan_type, sg.*,
+                      s.patient_id AS patient_id, ra.id AS source_archive_id,
+                      CASE WHEN json_valid(ar.gait_json)
+                           THEN COALESCE(json_extract(ar.gait_json, '$.cycleCount'),
+                                         json_array_length(ar.gait_json, '$.cycles'))
+                      END AS cycle_count,
+                      CASE WHEN json_valid(ar.gait_json)
+                           THEN json_extract(ar.gait_json, '$.analysisStatus')
+                      END AS analysis_status,
+                      (SELECT revision FROM regional_fsi_reviews WHERE scan_id=sc.id) AS review_revision,
                       s.is_reference AS is_reference,
                       ar.revision AS analysis_revision,
                       ar.algorithm_version AS algorithm_version,
@@ -4939,9 +5147,9 @@ def install_realtime_services(app, state):
                JOIN sessions s ON s.id = sc.session_id
                LEFT JOIN analysis_runs ar
                  ON ar.scan_id = sc.id AND ar.is_current = 1
-               LEFT JOIN recording_archives ra ON ra.id = ar.archive_id
-               WHERE sc.session_id = ?
-                 AND sg.source_type IN ('manual', 'virtual_clip')
+               LEFT JOIN recording_archives ra ON ra.id = ar.archive_id AND ra.session_id = sc.session_id
+               WHERE sc.session_id = ? AND sg.session_id = sc.session_id
+                 AND (sg.source_type IN ('manual', 'virtual_clip') OR sc.scan_type = 'baseline')
                ORDER BY CASE WHEN sc.scan_type = 'full_recording' THEN 0 ELSE 1 END,
                         sg.created_at ASC""",
             (session_id,),
@@ -4955,6 +5163,12 @@ def install_realtime_services(app, state):
             start = float(row["start_offset_sec"])
             end = float(row["end_offset_sec"])
             result.append({
+                "patientId": row["patient_id"],
+                "sessionId": session_id,
+                "archiveId": row["source_archive_id"],
+                "cycleCount": row["cycle_count"],
+                "analysisStatus": row["analysis_status"],
+                "reviewRevision": int(row["review_revision"] or 0),
                 "scanId": row["scan_id"],
                 "segmentId": row["id"],
                 "label": row["label"],
@@ -5022,6 +5236,22 @@ def install_realtime_services(app, state):
                 f"?start=0&end={duration}"
             ),
         }
+        if "patient_id" in row.keys():
+            payload["patientId"] = row["patient_id"]
+        # Use only the capture snapshot, never today's editable patient record.
+        payload["prostheticSide"] = None
+        if payload["available"]["manifest"]:
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest.get("archiveId") == row["id"] and manifest.get("sessionId") == session_id:
+                    side = manifest.get("anthropometry", {}).get("prostheticSide")
+                    if side in ("left", "right"):
+                        payload["prostheticSide"] = side
+                    for field in ("exercise", "assistiveDevice"):
+                        if isinstance(manifest.get(field), str):
+                            payload[field] = manifest[field]
+            except (OSError, ValueError, AttributeError):
+                pass
         if "session_created_at" in row.keys():
             payload["sessionCreatedAt"] = row["session_created_at"]
         if "is_reference" in row.keys():
@@ -5047,6 +5277,7 @@ def install_realtime_services(app, state):
             0.0,
             max(0.0, float(archive["duration_sec"] or 0.0)),
             session_id=session_id,
+            stored_archive_id=stored_archive_id,
             reprocess_raw=True,
         )
         result["archiveId"] = stored_archive_id
@@ -5058,7 +5289,7 @@ def install_realtime_services(app, state):
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT ra.*, s.created_at AS session_created_at,
+            """SELECT ra.*, s.patient_id AS patient_id, s.created_at AS session_created_at,
                       s.is_reference AS is_reference
                FROM recording_archives ra
                JOIN sessions s ON s.id = ra.session_id
@@ -5076,7 +5307,7 @@ def install_realtime_services(app, state):
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT ra.*, s.created_at AS session_created_at,
+            """SELECT ra.*, s.patient_id AS patient_id, s.created_at AS session_created_at,
                       s.is_reference AS is_reference
                FROM recording_archives ra
                JOIN sessions s ON s.id = ra.session_id
@@ -5197,6 +5428,10 @@ def install_realtime_services(app, state):
                     scan_ids,
                 )
                 cursor.execute(
+                    f"DELETE FROM regional_fsi_reviews WHERE scan_id IN ({scan_placeholders})",
+                    scan_ids,
+                )
+                cursor.execute(
                     f"DELETE FROM gait_cycle_analyses "
                     f"WHERE scan_id IN ({scan_placeholders})",
                     scan_ids,
@@ -5267,12 +5502,18 @@ def install_realtime_services(app, state):
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Video file is unavailable.")
         capture = cv2.VideoCapture(str(path))
-        media_position = video_media_position(
-            capture,
-            t,
-            video_timeline_duration(session_id, video_id),
-        )
-        capture.set(cv2.CAP_PROP_POS_MSEC, media_position * 1000)
+        archive = archive_for_video(session_id, video_id)
+        index = frame_index(session_id, archive, raw=False) if archive is not None else {}
+        if index:
+            view = "frontal" if archive["frontal_video_id"] == video_id else "sagittal"
+            nearest = nearest_frame(index.get(view, ()), t)
+            if nearest is None or abs(nearest[0] - t) > POSE_REPLAY_MAX_GAP_SECONDS:
+                capture.release()
+                raise HTTPException(404, "Không có khung hình ở thời điểm này.")
+            capture.set(cv2.CAP_PROP_POS_FRAMES, nearest[1])
+        else:
+            media_position = video_media_position(capture, t, video_timeline_duration(session_id, video_id))
+            capture.set(cv2.CAP_PROP_POS_MSEC, media_position * 1000)
         ok, frame = capture.read()
         capture.release()
         if not ok:
@@ -5416,6 +5657,8 @@ def install_realtime_services(app, state):
                     frame,
                     nearest["landmarks"],
                     sagittal=pose_view == "sagittal",
+                    model_points=bool(stored_pose.get("poseModel"))
+                    and stored_pose["poseModel"] == getattr(state, "POSE_MODEL_NAME", None),
                 )
                 # Skeletons may be held briefly over a missing pose. Numbers
                 # must instead belong to this frame, not a neighbouring step.
@@ -5449,22 +5692,13 @@ def install_realtime_services(app, state):
                     capture, start, timeline_duration
                 )
                 media_end = video_media_position(capture, end, timeline_duration)
-                capture.set(cv2.CAP_PROP_POS_MSEC, media_start * 1000)
+                seek_recording(capture, frame_times, start, media_start)
                 emitted = False
                 emitted_count = 0
                 playback_started = time.monotonic()
-                frame_interval = 1.0 / (playback_fps * rate)
                 while capture.isOpened():
-                    # Anchor every frame to one monotonic playback clock. A
-                    # fixed sleep after JPEG encoding accumulated that work on
-                    # every frame, so the MJPEG video drifted seconds behind
-                    # the pose overlay near the end of a sample.
-                    target_time = playback_started + emitted_count * frame_interval
-                    remaining = target_time - time.monotonic()
-                    if remaining > 0:
-                        time.sleep(remaining)
                     position = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
-                    if position > media_end:
+                    if not frame_times and position > media_end:
                         break
                     ok, frame = capture.read()
                     if not ok:
@@ -5473,7 +5707,21 @@ def install_realtime_services(app, state):
                         capture.get(cv2.CAP_PROP_POS_FRAMES) or 1
                     ) - 1
                     fallback_time = start + emitted_count / playback_fps
-                    overlay_pose(frame, source_frame_index, fallback_time)
+                    if frame_times:
+                        if source_frame_index >= len(frame_times):
+                            break
+                        t = frame_times[source_frame_index]
+                        if t is None or t < start:
+                            continue
+                        if t > end:
+                            break
+                    else:
+                        t = fallback_time
+                    # Keep holes in real time rather than compressing the video.
+                    remaining = playback_started + (t - start) / rate - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    overlay_pose(frame, source_frame_index, t)
                     encoded, jpeg = cv2.imencode(".jpg", frame)
                     if encoded:
                         emitted = True

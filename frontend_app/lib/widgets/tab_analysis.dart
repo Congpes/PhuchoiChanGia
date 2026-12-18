@@ -1,3 +1,4 @@
+import '../models/recording_history.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -8,20 +9,22 @@ import '../l10n/localized_text.dart';
 import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 
-import '../demo/demo_presentation_profile.dart';
+import '../demo/phone_reference.dart';
 import '../models/gait_data.dart';
+import '../models/analysis_view_state.dart';
 import '../providers/session_provider.dart';
 import '../theme/app_theme.dart';
 import 'analysis_section_switcher.dart';
+import 'analysis_workspace_layout.dart';
 import 'app_alert.dart';
-import 'fsr_force_phase_analysis.dart';
-
-import 'fsr_region_analysis.dart';
-import 'fsr_replay_analysis.dart';
-
+import 'data_source_info_panel.dart';
+import 'regional_fsi_panel.dart';
+import 'recorded_angle_timeline.dart';
 import 'gait_cycle_analysis.dart';
 import 'metrics_grid.dart';
+import 'phone_demo_charts.dart';
 import 'pose_replay_overlay.dart';
+import 'synced_video_controls.dart';
 import 'video_stream.dart';
 
 enum _AnalysisCameraView { compact, full, hidden }
@@ -29,6 +32,8 @@ enum _AnalysisCameraView { compact, full, hidden }
 enum _AnalysisAction {
   cameraCompact,
   cameraFull,
+  openLibrary,
+  openInformation,
   reanalyze,
   toggleDemo,
   openDemoInScan,
@@ -37,13 +42,12 @@ enum _AnalysisAction {
 enum _AnalysisPanel {
   cameraCycles,
   gaitMetrics,
-  fsrRegions,
   fsrPhases,
-  fsrReplay,
 }
 
 class _ClipInfo {
   const _ClipInfo({
+    this.archiveId='',
     required this.scanId,
     required this.label,
     required this.start,
@@ -59,6 +63,7 @@ class _ClipInfo {
     required this.poseReplayAvailable,
   });
 
+  final String archiveId;
   final String scanId;
   final String label;
   final double start;
@@ -83,6 +88,7 @@ class _ClipInfo {
   }
 
   factory _ClipInfo.fromJson(Map<String, dynamic> json) => _ClipInfo(
+        archiveId: json['archiveId']?.toString()??'',
         scanId: json['scanId']?.toString() ?? '',
         label:
             json['label']?.toString() ?? '\u0110o\u1ea1n ph\u00e2n t\u00edch',
@@ -169,7 +175,13 @@ class _MenuAction extends StatelessWidget {
       children: [
         Icon(icon, size: 17, color: AppColors.textSecondary),
         const SizedBox(width: 10),
-        Text(label),
+        Expanded(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
       ],
     );
   }
@@ -183,30 +195,44 @@ class TabAnalysis extends StatefulWidget {
 }
 
 class _TabAnalysisState extends State<TabAnalysis> {
-  static const String _demoArchiveId = 'rec-44479af3887d';
-  static const String _demoSessionId = 's-6c4a45bfdc';
-  static const String _demoScanId = 'clip-333d9448';
-  static const String _demoFsrScanId = 'clip-fd7a8f16';
+  static const _demoClip = _ClipInfo(
+    scanId: 'phone-02',
+    label: 'Mẫu tham chiếu',
+    start: 0,
+    end: phoneReferenceDuration,
+    frontalUrl: phoneReferenceFrontal,
+    sagittalUrl: phoneReferenceSagittal,
+    createdAt: '',
+    isReference: true,
+    scanType: 'segment',
+    analysisRevision: 0,
+    algorithmVersion: 'RTMPose-x Halpe26',
+    captureKind: 'annotated',
+    poseReplayAvailable: false,
+  );
 
   List<_ClipInfo> _clips = [];
   List<_RecordingInfo> _recordings = [];
-  _ClipInfo? _demoClip;
   String? _selectedId;
   String? _deletingArchiveId;
   String? _reanalyzingScanId;
   String? _loadedSessionId;
   int? _loadedScanCount;
+  String? _loadingSessionId;
+  String? _lastLoadAttemptSessionId;
+  int? _lastLoadAttemptScanCount;
+  int _loadGeneration = 0;
   bool _loading = false;
   String? _error;
   Timer? _playTimer;
   double _position = 0;
   bool _playing = false;
-  double _playbackStreamStart = 0;
-  int _playbackGeneration = 0;
   int _analysisGeneration = 0;
+  bool _libraryDialogOpen = false;
   bool _useDemoVideos = false;
   bool _libraryCollapsed = false;
   _AnalysisPanel _analysisPanel = _AnalysisPanel.cameraCycles;
+  AnalysisViewMode _viewMode = AnalysisViewMode.phase;
   _AnalysisCameraView _cameraView = _AnalysisCameraView.compact;
   _AnalysisCameraView _cameraViewBeforePresentation =
       _AnalysisCameraView.compact;
@@ -217,10 +243,7 @@ class _TabAnalysisState extends State<TabAnalysis> {
 
   AnalysisSection get _analysisSection => switch (_analysisPanel) {
         _AnalysisPanel.cameraCycles => AnalysisSection.jointAngles,
-        _AnalysisPanel.fsrRegions ||
-        _AnalysisPanel.fsrPhases ||
-        _AnalysisPanel.fsrReplay =>
-          AnalysisSection.fsrForce,
+        _AnalysisPanel.fsrPhases => AnalysisSection.fsrForce,
         _AnalysisPanel.gaitMetrics => AnalysisSection.balance,
       };
 
@@ -237,7 +260,6 @@ class _TabAnalysisState extends State<TabAnalysis> {
   void initState() {
     super.initState();
     _demoVideoController = SyncedVideoController();
-    _demoVideoController.setPlaybackRate(0.8);
   }
 
   @override
@@ -247,60 +269,30 @@ class _TabAnalysisState extends State<TabAnalysis> {
     super.dispose();
   }
 
-  Future<_ClipInfo?> _fetchDemoClip() async {
-    try {
-      final responses = await Future.wait([
-        http.get(
-          Uri.parse(
-            'http://localhost:8000/sessions/$_demoSessionId/analysis-clips',
-          ),
-        ),
-        http.get(
-          Uri.parse(
-            'http://localhost:8000/sessions/$_demoSessionId/recordings',
-          ),
-        ),
-      ]).timeout(const Duration(seconds: 4));
-      if (responses.any((response) => response.statusCode != 200)) return null;
-
-      final decodedClips = jsonDecode(responses[0].body);
-      final decodedRecordings = jsonDecode(responses[1].body);
-      if (decodedClips is! List || decodedRecordings is! List) return null;
-      final expectedArchive = decodedRecordings
-          .whereType<Map<String, dynamic>>()
-          .where(
-            (item) =>
-                item['archiveId']?.toString() == _demoArchiveId &&
-                item['sessionId']?.toString() == _demoSessionId,
-          )
-          .firstOrNull;
-      if (expectedArchive == null) return null;
-
-      final clip = decodedClips
-          .whereType<Map<String, dynamic>>()
-          .map(_ClipInfo.fromJson)
-          .where((clip) => clip.scanId == _demoScanId)
-          .firstOrNull;
-      if (clip == null || !clip.poseReplayAvailable) return null;
-      final sameFrontalSource = clip.frontalUrl.split('?').first ==
-          expectedArchive['frontalVideoUrl']?.toString().split('?').first;
-      final sameSagittalSource = clip.sagittalUrl.split('?').first ==
-          expectedArchive['sagittalVideoUrl']?.toString().split('?').first;
-      return sameFrontalSource && sameSagittalSource ? clip : null;
-    } catch (_) {
-      return null;
+  int _handledRequest=0;
+  _ClipInfo? _rawSource;
+  bool _fromHistory=false;
+  bool _overview=false;
+  Future<void> _load(String sessionId,{RecordingSource? target}) async {
+    if (target==null && _loading && _loadingSessionId == sessionId) return;
+    if (target!=null) {
+      _playTimer?.cancel();
+      _demoVideoController.pause();
+      _playing=false;
+      _useDemoVideos=false;
+      _fromHistory=true;
+      _selectedId=null;
+      _clips=[];
+      _rawSource=null;
     }
-  }
-
-  Future<void> _load(String sessionId) async {
-    if (_loading) return;
+    final requestGeneration = ++_loadGeneration;
     final patientId = context.read<SessionProvider>().activePatient?.id ?? '';
     setState(() {
       _loading = true;
+      _loadingSessionId = sessionId;
       _error = null;
     });
     try {
-      final demoClipFuture = _fetchDemoClip();
       final responses = await Future.wait([
         http.get(
           Uri.parse(
@@ -331,33 +323,63 @@ class _TabAnalysisState extends State<TabAnalysis> {
           .map(_RecordingInfo.fromJson)
           .where((item) => item.id.isNotEmpty)
           .toList();
-      final demoClip = await demoClipFuture;
-      if (!mounted) return;
+      if (!mounted || requestGeneration != _loadGeneration ||
+          context.read<SessionProvider>().activePatient?.id!=patientId ||
+          context.read<SessionProvider>().activeSession?.id!=sessionId) {
+        return;
+      }
+      RecordingSource? resolved;
+      if(target!=null){
+        resolved=HistoryData.join(patientId,decodedRecordings.whereType<JsonMap>().toList(),
+           decodedClips.whereType<JsonMap>().toList()).resolve(target.identity);
+        if(resolved==null) throw const FormatException('Nguồn đã thay đổi. Tải lại Lịch sử.');
+        _selectedId=resolved.scanId;
+        if(resolved.scanId.isNotEmpty) {
+          final selected=clips.indexWhere((e)=>e.scanId==resolved!.scanId);
+          if(selected<0) throw const FormatException('Không tìm thấy kết quả đã chọn.');
+          clips[selected]=_ClipInfo.fromJson({...resolved.data,
+            'frontalVideoUrl':resolved.hasView('frontal')?resolved.frontal:'',
+            'sagittalVideoUrl':resolved.hasView('sagittal')?resolved.sagittal:''});
+        } else {
+          _rawSource=_ClipInfo.fromJson({...resolved.data,'label':'Video chưa chọn đoạn','scanType':'full_recording',
+            'startOffsetSec':0,'endOffsetSec':resolved.end,'createdAt':resolved.data['startedAt'],
+            'frontalVideoUrl':resolved.hasView('frontal')?resolved.frontal:'',
+            'sagittalVideoUrl':resolved.hasView('sagittal')?resolved.sagittal:''});
+        }
+      }
       setState(() {
         _clips = clips;
         _recordings = recordings;
-        _demoClip = demoClip;
-        if (_useDemoVideos && demoClip == null) {
-          _useDemoVideos = false;
-        }
-        _selectedId = clips.any((clip) => clip.scanId == _selectedId)
+        _selectedId = _rawSource!=null ? null : clips.any((clip) => clip.scanId == _selectedId)
             ? _selectedId
             : (clips.isEmpty ? null : clips.first.scanId);
         _loadedSessionId = sessionId;
+        _lastLoadAttemptSessionId = sessionId;
         _loadedScanCount =
             context.read<SessionProvider>().activeSession?.scans.length;
-        final selected = _useDemoVideos
-            ? demoClip
-            : clips.where((clip) => clip.scanId == _selectedId).firstOrNull;
+        _lastLoadAttemptScanCount = _loadedScanCount;
+        final selected = _rawSource ??
+            clips.where((clip) => clip.scanId == _selectedId).firstOrNull;
         if (selected != null) {
-          _position = _previewPosition(selected);
-          _playbackStreamStart = _position;
+          _position = target!=null ? selected.start : _previewPosition(selected);
         }
       });
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted && requestGeneration == _loadGeneration) {
+        setState(() {
+          _error = error.toString();
+          _lastLoadAttemptSessionId = sessionId;
+          _lastLoadAttemptScanCount =
+              context.read<SessionProvider>().activeSession?.scans.length;
+        });
+      }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && requestGeneration == _loadGeneration) {
+        setState(() {
+          _loading = false;
+          _loadingSessionId = null;
+        });
+      }
     }
   }
 
@@ -450,7 +472,7 @@ class _TabAnalysisState extends State<TabAnalysis> {
           isRaw
               ? 'Video raw, ADC FSR và timeline gốc sẽ được giữ nguyên. '
                   'Hệ thống tạo revision mới cho skeleton, nhận bước chân, '
-                  'Newton/PeakFore/FSI và toàn bộ biểu đồ.'
+                  'các góc khớp và chu kỳ từ video.'
               : 'Đây là bản ghi cũ đã đóng skeleton lên video. Hệ thống vẫn '
                   'có thể phân tích lại ở chế độ best-effort, nhưng không thể '
                   'gỡ hoàn toàn khung xương cũ khỏi ảnh.',
@@ -504,8 +526,6 @@ class _TabAnalysisState extends State<TabAnalysis> {
       setState(() {
         _selectedId = clip.scanId;
         _position = _previewPosition(clip);
-        _playbackStreamStart = _position;
-        _playbackGeneration++;
         _analysisGeneration++;
       });
       AppAlert.show(
@@ -536,13 +556,30 @@ class _TabAnalysisState extends State<TabAnalysis> {
           child: Text(
               'Ch\u01b0a ch\u1ecdn b\u1ec7nh nh\u00e2n ho\u1eb7c phi\u00ean \u0111o.'));
     }
-    if ((_loadedSessionId != session.id ||
-            _loadedScanCount != session.scans.length) &&
-        !_loading) {
+    final target=provider.analysisRequest;
+    if(provider.activeTabIndex==3 && target!=null&&target.patientId==patient.id &&
+      target.sessionId==session.id && provider.analysisRequestSerial!=_handledRequest){
+      _handledRequest=provider.analysisRequestSerial;
+      WidgetsBinding.instance.addPostFrameCallback((_){
+        if (mounted&&provider.analysisRequest==target&&provider.activePatient?.id==target.patientId){
+          provider.analysisRequest=null;
+          _load(session.id,target:target);
+        }
+      });
+      return const Center(child:CircularProgressIndicator());
+    }
+    if(_loadedSessionId!=session.id){_rawSource=null;_selectedId=null;}
+    final needsLoad = _loadedSessionId != session.id ||
+        _loadedScanCount != session.scans.length;
+    final alreadyAttempted = _lastLoadAttemptSessionId == session.id &&
+        _lastLoadAttemptScanCount == session.scans.length;
+    if (needsLoad &&
+        !alreadyAttempted &&
+        (!_loading || _loadingSessionId != session.id)) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _load(session.id));
     }
 
-    final selectedClip =
+    final selectedClip = _loadedSessionId!=session.id ? null : _rawSource ??
         _clips.where((clip) => clip.scanId == _selectedId).firstOrNull;
     final allScans = <ScanResult>[
       if (session.baseline != null) session.baseline!,
@@ -551,152 +588,95 @@ class _TabAnalysisState extends State<TabAnalysis> {
     final selectedScan =
         allScans.where((scan) => scan.id == selectedClip?.scanId).firstOrNull;
     final playbackClip = _useDemoVideos ? _demoClip : selectedClip;
-    final playbackSessionId = _useDemoVideos ? _demoSessionId : session.id;
-    final analysisContent = _useDemoVideos
-        ? (_demoClip == null
-            ? const Center(
-                child: Text(
-                  'Không nạp được video mẫu đã khóa nguồn.',
-                  style: TextStyle(color: AppColors.textSecondary),
-                ),
-              )
-            : _demoAnalysisPanelContent())
+    final analysisContent = _error!=null && _fromHistory ? Center(child:Text(_error!)) : _rawSource!=null ?
+        const Center(child:Text('Video gốc · Chọn đoạn đã phân tích trong Lịch sử để xem kết quả.')) : _useDemoVideos
+        ? _demoAnalysisPanelContent()
         : selectedScan == null
             ? _emptyState()
             : _analysisPanelContent(
                 selectedScan,
+                selectedClip!,
                 session,
                 patient,
               );
 
-    return Row(
-      children: [
-        Expanded(
-          child: Column(
-            children: [
-              if (_cameraView == _AnalysisCameraView.hidden)
-                _captureChartBar(provider, selectedClip)
-              else
-                _titleBar(provider, selectedClip),
-              if (_cameraVisible && playbackClip != null) _analysisNavigation(),
-              if (_cameraVisible && playbackClip != null)
-                _videoPair(
-                  playbackSessionId,
-                  playbackClip,
-                  isDemo: _useDemoVideos,
-                ),
-              if (_cameraVisible && playbackClip != null)
-                _playbackControls(playbackClip),
-              Expanded(
-                child: _cameraView == _AnalysisCameraView.hidden
-                    ? ColoredBox(
-                        color: AppColors.panel,
-                        child: analysisContent,
-                      )
-                    : analysisContent,
-              ),
-            ],
-          ),
-        ),
-        if (_cameraView != _AnalysisCameraView.hidden) _clipList(session),
-      ],
+    final summary=ListView(padding:const EdgeInsets.all(16),children:[
+       const Text('Tổng quan',style:TextStyle(fontSize:22,fontWeight:FontWeight.w700)),
+       if(selectedClip!=null)Text('${selectedClip.label} · ${selectedClip.start.toStringAsFixed(2)}–${selectedClip.end.toStringAsFixed(2)} s · Phiên bản ${selectedClip.analysisRevision}'),
+       if(selectedScan!=null)...[
+        Text('Nhịp bước: ${selectedScan.cadence?.toStringAsFixed(1)??"—"} bước/phút'),
+        Text('Sải chân ước tính: ${selectedScan.strideLength?.toStringAsFixed(2)??"—"} m'),
+        if(selectedScan.actualAdjustmentNotes.isNotEmpty)Text(selectedScan.actualAdjustmentNotes,translate:false),
+       ]else const Text('Chưa có kết quả phân tích.'),
+       TextButton(onPressed:()=>setState(()=>_overview=false),child:const Text('Mở biểu đồ')),
+    ]);
+    return AnalysisWorkspaceLayout(
+      header: _cameraView == _AnalysisCameraView.hidden
+          ? _captureChartBar(provider, selectedClip)
+          : _titleBar(provider, selectedClip),
+      navigation: _overview&&!_useDemoVideos?const SizedBox.shrink():_analysisNavigation(),
+      camera: playbackClip == null
+          ? null
+          : _videoPair(
+              session.id,
+              playbackClip,
+              isDemo: _useDemoVideos,
+            ),
+      cameraExpanded: _cameraVisible && playbackClip != null,
+      cameraHeight: _overview&&!_useDemoVideos?270:_cameraCompact ? 156 : 240,
+      playbackControls: playbackClip == null
+          ? const SizedBox.shrink()
+          : _useDemoVideos
+              ? SyncedVideoControls(controller: _demoVideoController)
+              : _playbackControls(playbackClip),
+      chart: ColoredBox(color: AppColors.panel, child: _overview&&!_useDemoVideos?summary:analysisContent),
     );
   }
 
   Widget _demoAnalysisPanelContent() {
     return switch (_analysisPanel) {
-      _AnalysisPanel.cameraCycles => GaitCycleAnalysis(
-          key: ValueKey(
-            'camera-$_demoScanId-${_demoClip!.analysisRevision}',
-          ),
-          scanId: _demoScanId,
-          presentationProfile: true,
+      _AnalysisPanel.cameraCycles => PhoneDemoCharts(
+          controller: _demoVideoController,
+          angles: const {PhoneDemoAngle.knee, PhoneDemoAngle.hip},
+          showSummary: _viewMode == AnalysisViewMode.phase,
         ),
-      _AnalysisPanel.gaitMetrics => _demoMetricsPanel(),
-      _AnalysisPanel.fsrRegions => FsrRegionAnalysis(
-          key: ValueKey('fsr-regions-$_demoFsrScanId-$_analysisGeneration'),
-          scanId: _demoFsrScanId,
-          presentationProfile: true,
+      _AnalysisPanel.gaitMetrics => PhoneDemoCharts(
+          controller: _demoVideoController,
+          angles: const {PhoneDemoAngle.trunk, PhoneDemoAngle.lateralTrunk},
         ),
-      _AnalysisPanel.fsrPhases => FsrForcePhaseAnalysis(
-          key: ValueKey('fsr-phases-$_demoFsrScanId-$_analysisGeneration'),
-          scanId: _demoFsrScanId,
-          sourceLabel: 'Dữ liệu chuẩn',
-          presentationProfile: true,
-        ),
-      _AnalysisPanel.fsrReplay => FsrReplayAnalysis(
-          key: ValueKey('fsr-replay-$_demoFsrScanId-$_analysisGeneration'),
-          scanId: _demoFsrScanId,
-          presentationProfile: true,
-          position: _position,
-        ),
+      _AnalysisPanel.fsrPhases => const Center(
+          child: Text(
+              'Video mẫu thiếu FSR đã zero và mốc đồng bộ của cùng lượt đo.')),
     };
   }
 
-  Widget _demoMetricsPanel() {
-    return Column(
-      children: [
-        Container(
-          width: double.infinity,
-          margin: const EdgeInsets.fromLTRB(12, 9, 12, 0),
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-          decoration: BoxDecoration(
-            color: AppColors.warning.withValues(alpha: 0.08),
-            border: Border.all(
-              color: AppColors.warning.withValues(alpha: 0.45),
-            ),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: const Row(
-            children: [
-              Icon(
-                Icons.assistant_direction_outlined,
-                size: 16,
-                color: AppColors.warning,
-              ),
-              SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'NHẬN ĐỊNH THAM KHẢO · Hai chân lệch nhẹ khoảng 2–4%. '
-                  'Khuyến nghị tinh chỉnh nhỏ, sau đó quét xác minh.',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.textPrimary,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: MetricsGrid(
-            key: const ValueKey('demo-mild-left-prosthetic-metrics'),
-            scan: DemoPresentationProfile.scan,
-            baseline: DemoPresentationProfile.baseline,
-            patient: DemoPresentationProfile.patient,
-          ),
-        ),
-      ],
-    );
-  }
-
   String get _analysisPanelLabel => switch (_analysisPanel) {
-        _AnalysisPanel.cameraCycles => 'GÓC KHỚP · CHU KỲ',
-        _AnalysisPanel.gaitMetrics => 'THĂNG BẰNG · CHỈ SỐ',
-        _AnalysisPanel.fsrRegions => 'LỰC FSR · 3 VÙNG',
-        _AnalysisPanel.fsrPhases => 'LỰC FSR · TỔNG HỢP',
-        _AnalysisPanel.fsrReplay => 'LỰC FSR · THEO THỜI ĐIỂM',
+        _AnalysisPanel.cameraCycles => _viewMode == AnalysisViewMode.time
+            ? 'GÓC KHỚP · THEO THỜI GIAN'
+            : 'GÓC KHỚP · CHU KỲ',
+        _AnalysisPanel.gaitMetrics =>
+          (_useDemoVideos || _viewMode == AnalysisViewMode.time)
+              ? 'THĂNG BẰNG · NGHIÊNG THÂN'
+              : 'THĂNG BẰNG · CHỈ SỐ',
+        _AnalysisPanel.fsrPhases => 'FSI theo vùng và thì bước',
       };
 
   Widget _analysisPanelContent(
     ScanResult scan,
+    _ClipInfo clip,
     GaitSession session,
     Patient patient,
   ) {
-    final fsrScanId = _useDemoVideos ? _demoFsrScanId : scan.id;
+    if (_viewMode == AnalysisViewMode.time &&
+        _analysisPanel != _AnalysisPanel.fsrPhases) {
+      return RecordedAngleTimeline(
+          key: ValueKey('timeline-${scan.id}-$_analysisGeneration'),
+          scanId: scan.id,
+          position: _position,
+          start: clip.start,
+          end: clip.end,
+          balance: _analysisPanel == _AnalysisPanel.gaitMetrics);
+    }
     return switch (_analysisPanel) {
       _AnalysisPanel.cameraCycles => GaitCycleAnalysis(
           key: ValueKey('camera-${scan.id}-$_analysisGeneration'),
@@ -708,23 +688,19 @@ class _TabAnalysisState extends State<TabAnalysis> {
           baseline: session.baseline,
           patient: patient,
         ),
-      _AnalysisPanel.fsrRegions => FsrRegionAnalysis(
-          key: ValueKey('fsr-regions-$fsrScanId-$_analysisGeneration'),
-          scanId: fsrScanId,
-          presentationProfile: _useDemoVideos,
-        ),
-      _AnalysisPanel.fsrPhases => FsrForcePhaseAnalysis(
-          key: ValueKey('fsr-phases-$fsrScanId-$_analysisGeneration'),
-          scanId: fsrScanId,
-          presentationProfile: _useDemoVideos,
-          sourceLabel: _useDemoVideos ? 'FSR mẫu đã lưu' : null,
-        ),
-      _AnalysisPanel.fsrReplay => FsrReplayAnalysis(
-          key: ValueKey('fsr-replay-$fsrScanId-$_analysisGeneration'),
-          scanId: fsrScanId,
-          presentationProfile: _useDemoVideos,
+      _AnalysisPanel.fsrPhases => RegionalFsiPanel(
+          key: ValueKey('fsi-${scan.id}-$_analysisGeneration'),
+          scanId: scan.id,
+          healthySide: patient.healthyLeg.name,
           position: _position,
-        ),
+          playing: _playing,
+          onSeek: (t) {
+            _playTimer?.cancel();
+            setState(() {
+              _playing = false;
+              _position = t.clamp(clip.start, clip.end);
+            });
+          }),
     };
   }
 
@@ -733,32 +709,23 @@ class _TabAnalysisState extends State<TabAnalysis> {
       tooltip: context.tr('Chọn nội dung phân tích'),
       enabled: enabled,
       initialValue: _analysisPanel,
-      onSelected: (panel) => setState(() => _analysisPanel = panel),
+      onSelected: _selectPanel,
       itemBuilder: (context) => [
         _analysisMenuHeader('GÓC KHỚP'),
         _analysisMenuItem(
           _AnalysisPanel.cameraCycles,
-          'Chu kỳ khớp · Mean ± SD',
+          _useDemoVideos
+              ? 'Gối và hông theo thời gian'
+              : 'Chu kỳ khớp · Mean ± SD',
         ),
         const PopupMenuDivider(),
-        _analysisMenuHeader('LỰC FSR'),
+        _analysisMenuHeader('FSR'),
         _analysisMenuItem(
-          _AnalysisPanel.fsrPhases,
-          'Tổng hợp · FSI & 3 pha',
-        ),
-        _analysisMenuItem(
-          _AnalysisPanel.fsrRegions,
-          'Theo 3 vùng · Mean ± SD',
-        ),
-        _analysisMenuItem(
-          _AnalysisPanel.fsrReplay,
-          'Theo thời điểm video',
-        ),
-        const PopupMenuDivider(),
+            _AnalysisPanel.fsrPhases, 'FSI theo vùng và thì bước'),
         _analysisMenuHeader('THĂNG BẰNG'),
         _analysisMenuItem(
           _AnalysisPanel.gaitMetrics,
-          'Chỉ số & đối xứng',
+          _useDemoVideos ? 'Độ nghiêng thân' : 'Chỉ số & đối xứng',
         ),
       ],
       child: Container(
@@ -817,11 +784,25 @@ class _TabAnalysisState extends State<TabAnalysis> {
     setState(() {
       _analysisPanel = switch (section) {
         AnalysisSection.jointAngles => _AnalysisPanel.cameraCycles,
-        AnalysisSection.fsrForce => _analysisSection == AnalysisSection.fsrForce
-            ? _analysisPanel
-            : _AnalysisPanel.fsrPhases,
+        AnalysisSection.fsrForce => _AnalysisPanel.fsrPhases,
         AnalysisSection.balance => _AnalysisPanel.gaitMetrics,
       };
+      if (section != AnalysisSection.fsrForce) {
+        _viewMode = AnalysisViewMode.phase;
+      }
+    });
+  }
+
+  void _selectPanel(_AnalysisPanel panel) {
+    setState(() {
+      _analysisPanel = panel;
+      _viewMode = AnalysisViewMode.phase;
+    });
+  }
+
+  void _selectViewMode(AnalysisViewMode mode) {
+    setState(() {
+      _viewMode = mode;
     });
   }
 
@@ -839,10 +820,39 @@ class _TabAnalysisState extends State<TabAnalysis> {
             onChanged: _selectAnalysisSection,
           );
           final sectionDetail = _analysisSectionDetail();
+          final showViewMode = _analysisSection != AnalysisSection.fsrForce &&
+              (!_useDemoVideos || _analysisSection != AnalysisSection.balance);
+          final angleSummary =
+              _useDemoVideos && _analysisSection == AnalysisSection.jointAngles;
+          final viewModeControl = SegmentedButton<AnalysisViewMode>(
+            segments: [
+              ButtonSegment(
+                value: AnalysisViewMode.phase,
+                label: Text(context.tr(angleSummary ? 'Tổng hợp' : 'Theo pha')),
+              ),
+              ButtonSegment(
+                value: AnalysisViewMode.time,
+                label: Text(context.tr('Theo thời gian')),
+              ),
+            ],
+            selected: {_viewMode},
+            onSelectionChanged: (selection) => _selectViewMode(selection.first),
+            showSelectedIcon: false,
+            style: const ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              textStyle: WidgetStatePropertyAll(
+                TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+            ),
+          );
 
           if (constraints.maxWidth >= 760) {
             return Row(
               children: [
+                if (showViewMode) ...[
+                  viewModeControl,
+                  const SizedBox(width: 14),
+                ],
                 SizedBox(width: 380, child: switcher),
                 const SizedBox(width: 16),
                 const SizedBox(
@@ -857,6 +867,10 @@ class _TabAnalysisState extends State<TabAnalysis> {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (showViewMode) ...[
+                viewModeControl,
+                const SizedBox(height: 8),
+              ],
               switcher,
               const SizedBox(height: 7),
               sectionDetail,
@@ -871,34 +885,18 @@ class _TabAnalysisState extends State<TabAnalysis> {
     return switch (_analysisSection) {
       AnalysisSection.jointAngles => _sectionHint(
           Icons.multiline_chart_outlined,
-          'Gối · hông · thân · Mean ± SD',
+          _viewMode == AnalysisViewMode.time
+              ? 'Gối và hông theo thời gian video'
+              : 'Chu kỳ cùng chân · Mean ± SD',
         ),
       AnalysisSection.balance => _sectionHint(
           Icons.monitor_heart_outlined,
-          'Nhịp đi · đối xứng · xương chậu',
+          (_useDemoVideos || _viewMode == AnalysisViewMode.time)
+              ? 'Độ nghiêng thân'
+              : 'Nhịp đi · đối xứng · xương chậu',
         ),
-      AnalysisSection.fsrForce => Wrap(
-          alignment: WrapAlignment.end,
-          spacing: 6,
-          runSpacing: 5,
-          children: [
-            _analysisPanelTab(
-              _AnalysisPanel.fsrPhases,
-              'Tổng hợp',
-              Icons.analytics_outlined,
-            ),
-            _analysisPanelTab(
-              _AnalysisPanel.fsrRegions,
-              '3 vùng',
-              Icons.grid_view_outlined,
-            ),
-            _analysisPanelTab(
-              _AnalysisPanel.fsrReplay,
-              'Theo thời điểm',
-              Icons.play_circle_outline,
-            ),
-          ],
-        ),
+      AnalysisSection.fsrForce =>
+        _sectionHint(Icons.sensors, 'Gót và bàn trước · 4 chỉ số'),
     };
   }
 
@@ -923,37 +921,6 @@ class _TabAnalysisState extends State<TabAnalysis> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _analysisPanelTab(
-    _AnalysisPanel panel,
-    String label,
-    IconData icon,
-  ) {
-    final selected = _analysisPanel == panel;
-    return OutlinedButton.icon(
-      onPressed: () => setState(() => _analysisPanel = panel),
-      icon: Icon(icon, size: 14),
-      label: Text(label),
-      style: OutlinedButton.styleFrom(
-        minimumSize: const Size(0, 31),
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        visualDensity: VisualDensity.compact,
-        foregroundColor: selected ? AppColors.accent : AppColors.textSecondary,
-        backgroundColor: selected
-            ? AppColors.accent.withValues(alpha: 0.08)
-            : AppColors.panel,
-        side: BorderSide(
-          color: selected
-              ? AppColors.accent.withValues(alpha: 0.55)
-              : AppColors.border,
-        ),
-        textStyle: TextStyle(
-          fontSize: 10,
-          fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-        ),
       ),
     );
   }
@@ -1034,6 +1001,17 @@ class _TabAnalysisState extends State<TabAnalysis> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (_useDemoVideos || (activeClip?.isReference ?? false)) ...[
+                const SizedBox(width: 7),
+                Text(
+                  context.tr('Mẫu'),
+                  style: const TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.warning,
+                  ),
+                ),
+              ],
               const SizedBox(width: 8),
               _analysisPanelMenu(),
               const SizedBox(width: 8),
@@ -1083,11 +1061,16 @@ class _TabAnalysisState extends State<TabAnalysis> {
           return Row(
             children: [
               IconButton(
-                onPressed: () => provider.setTabIndex(2),
+                onPressed: () => provider.setTabIndex(_fromHistory?4:2),
                 icon: const Icon(Icons.arrow_back, size: 20),
-                tooltip: context.tr('Về màn Scan'),
+                tooltip: context.tr(_fromHistory?'Về Lịch sử':'Về màn Scan'),
                 visualDensity: VisualDensity.compact,
               ),
+              if(clip!=null&&!_useDemoVideos) IconButton(tooltip:_overview?'Mở biểu đồ':'Tổng quan · thu gọn biểu đồ',
+                icon:Icon(_overview?Icons.expand_more:Icons.expand_less),onPressed:()=>setState(()=>_overview=!_overview)),
+              if(clip!=null&&!_useDemoVideos&&clip.scanId.isNotEmpty&&!clip.isReference)
+                IconButton(tooltip:'Chọn làm mốc A',icon:const Icon(Icons.bookmark_add_outlined),
+                  onPressed:()=>provider.anchorHistory(clip.scanId,clip.analysisRevision)),
               if (showTitle) ...[
                 const SizedBox(width: 3),
                 const Text(
@@ -1131,6 +1114,28 @@ class _TabAnalysisState extends State<TabAnalysis> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if ((_useDemoVideos || (activeClip?.isReference ?? false)) &&
+                  constraints.maxWidth >= 620) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: AppColors.warning.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: AppColors.warning.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Text(
+                    context.tr('Mẫu'),
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
               if (_reanalyzingScanId != null) ...[
                 const SizedBox(width: 8),
                 const SizedBox.square(
@@ -1144,9 +1149,7 @@ class _TabAnalysisState extends State<TabAnalysis> {
               const SizedBox(width: 8),
               if (constraints.maxWidth >= 720)
                 OutlinedButton.icon(
-                  onPressed: (_useDemoVideos || _demoClip != null)
-                      ? () => _toggleDemoVideos(clip)
-                      : null,
+                  onPressed: () => _toggleDemoVideos(clip),
                   icon: Icon(
                     _useDemoVideos
                         ? Icons.analytics_outlined
@@ -1171,9 +1174,7 @@ class _TabAnalysisState extends State<TabAnalysis> {
                 )
               else
                 IconButton(
-                  onPressed: (_useDemoVideos || _demoClip != null)
-                      ? () => _toggleDemoVideos(clip)
-                      : null,
+                  onPressed: () => _toggleDemoVideos(clip),
                   icon: Icon(
                     _useDemoVideos
                         ? Icons.analytics_outlined
@@ -1238,7 +1239,21 @@ class _TabAnalysisState extends State<TabAnalysis> {
         ),
         const PopupMenuDivider(),
         _analysisActionHeader('DỮ LIỆU & VIDEO'),
-        if (clip != null && !_useDemoVideos)
+        const PopupMenuItem<_AnalysisAction>(
+          value: _AnalysisAction.openLibrary,
+          child: _MenuAction(
+            icon: Icons.video_library_outlined,
+            label: 'Bản ghi',
+          ),
+        ),
+        const PopupMenuItem<_AnalysisAction>(
+          value: _AnalysisAction.openInformation,
+          child: _MenuAction(
+            icon: Icons.info_outline,
+            label: 'Thông tin nguồn',
+          ),
+        ),
+        if (clip != null && !_useDemoVideos && clip.scanId.isNotEmpty)
           PopupMenuItem<_AnalysisAction>(
             value: _AnalysisAction.reanalyze,
             enabled: _reanalyzingScanId == null,
@@ -1249,20 +1264,16 @@ class _TabAnalysisState extends State<TabAnalysis> {
           ),
         PopupMenuItem<_AnalysisAction>(
           value: _AnalysisAction.toggleDemo,
-          enabled: _useDemoVideos || _demoClip != null,
           child: _MenuAction(
             icon: _useDemoVideos
                 ? Icons.analytics_outlined
                 : Icons.movie_outlined,
-            label: _useDemoVideos
-                ? 'Trở lại bản phân tích'
-                : 'Xem video mẫu · 0,8×',
+            label: _useDemoVideos ? 'Trở lại bản phân tích' : 'Xem video mẫu',
           ),
         ),
-        PopupMenuItem<_AnalysisAction>(
+        const PopupMenuItem<_AnalysisAction>(
           value: _AnalysisAction.openDemoInScan,
-          enabled: _demoClip != null,
-          child: const _MenuAction(
+          child: _MenuAction(
             icon: Icons.open_in_new,
             label: 'Mở video mẫu ở Scan',
           ),
@@ -1300,6 +1311,13 @@ class _TabAnalysisState extends State<TabAnalysis> {
       case _AnalysisAction.cameraFull:
         setState(() => _cameraView = _AnalysisCameraView.full);
         break;
+      case _AnalysisAction.openLibrary:
+        final session = provider.activeSession;
+        if (session != null) unawaited(_showClipLibrary(session));
+        break;
+      case _AnalysisAction.openInformation:
+        unawaited(_showSourceInformation(provider, clip));
+        break;
       case _AnalysisAction.reanalyze:
         final session = provider.activeSession;
         if (clip != null && session != null) {
@@ -1315,34 +1333,105 @@ class _TabAnalysisState extends State<TabAnalysis> {
     }
   }
 
+  Future<void> _showClipLibrary(GaitSession session) async {
+    if (_libraryDialogOpen) return;
+    _libraryDialogOpen = true;
+    _libraryCollapsed = false;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => Dialog(
+          child: SizedBox(
+            width: 380,
+            height: MediaQuery.sizeOf(dialogContext).height * 0.82,
+            child: _clipList(session),
+          ),
+        ),
+      );
+    } finally {
+      _libraryDialogOpen = false;
+    }
+  }
+
+  Future<void> _showSourceInformation(
+    SessionProvider provider,
+    _ClipInfo? clip,
+  ) async {
+    final scanId = _useDemoVideos ? _demoClip.scanId : clip?.scanId;
+    final isReference = _useDemoVideos || (clip?.isReference ?? false);
+    Widget sourceRow(String label, String value) => Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(width: 96, child: Text('${context.tr(label)}:')),
+            Expanded(
+              child: Text(value, translate: false),
+            ),
+          ],
+        );
+    final showsFsr = _analysisPanel == _AnalysisPanel.fsrPhases;
+    final sources = <Widget>[
+      sourceRow(
+          'Camera',
+          _useDemoVideos
+              ? 'phone-02 · RTMPose-x'
+              : 'bản ghi ${clip?.scanId ?? 'chưa chọn'}'),
+      sourceRow('Phân tích',
+          '${scanId ?? 'chưa chọn bản ghi'} · $_analysisPanelLabel'),
+      if (showsFsr)
+        sourceRow(
+            'FSR',
+            _useDemoVideos
+                ? 'không có dữ liệu cùng lượt'
+                : 'bản ghi ${scanId ?? 'chưa chọn'}'),
+      sourceRow('Phiên', provider.activeSession?.id ?? 'chưa chọn'),
+      if (isReference)
+        Text(context
+            .tr('Nguồn mẫu: hồ sơ minh họa, không phải dữ liệu đo đồng bộ.')),
+    ];
+    final diagnostics = <Widget>[
+      Text(_useDemoVideos
+          ? 'Video mẫu không có FSR cùng lượt đo.'
+          : 'Dùng thời gian bản ghi để đối chiếu camera và các thì bước. Với video cũ thiếu mốc khung hình, vị trí phát chỉ là ước tính.')
+    ];
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => Dialog(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 620,
+            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.82,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(12),
+            child: DataSourceInfoPanel(
+              sourceRows: sources,
+              diagnosticRows: diagnostics,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   void _toggleDemoVideos(_ClipInfo? selectedClip) {
     _playTimer?.cancel();
     final showDemo = !_useDemoVideos;
-    if (showDemo && _demoClip == null) {
-      AppAlert.show(
-        context,
-        'Không nạp được archive $_demoArchiveId. '
-        'Hãy kiểm tra backend rồi thử lại.',
-        tone: AppAlertTone.error,
-      );
-      return;
-    }
     final targetClip = showDemo ? _demoClip : selectedClip;
     setState(() {
       _useDemoVideos = showDemo;
-      if (showDemo) _analysisPanel = _AnalysisPanel.gaitMetrics;
+      if (showDemo) {
+        _analysisPanel = _AnalysisPanel.cameraCycles;
+        _viewMode = AnalysisViewMode.phase;
+      }
       if (targetClip != null) {
         _position = _previewPosition(targetClip);
-        _playbackStreamStart = _position;
-        _playbackGeneration++;
       }
       _playing = false;
     });
+    _demoVideoController.pause();
     if (showDemo) {
-      _demoVideoController.setPlaybackRate(0.8);
-      _togglePlayback(targetClip!);
-    } else {
-      _demoVideoController.pause();
+      _demoVideoController.seek(0);
+      _demoVideoController.play();
     }
   }
 
@@ -1368,53 +1457,41 @@ class _TabAnalysisState extends State<TabAnalysis> {
   void _selectClip(_ClipInfo clip) {
     _playTimer?.cancel();
     _demoVideoController.pause();
+    if (_libraryDialogOpen) Navigator.of(context).pop();
     setState(() {
+      _rawSource=null;
       _selectedId = clip.scanId;
       _useDemoVideos = false;
       _position = _previewPosition(clip);
-      _playbackStreamStart = _position;
-      _playbackGeneration++;
       _playing = false;
     });
   }
 
   void _togglePlayback(_ClipInfo clip) {
-    final isDemo = _useDemoVideos && clip.scanId == _demoScanId;
     if (_playing) {
       _playTimer?.cancel();
-      if (isDemo) _demoVideoController.pause();
       setState(() => _playing = false);
       return;
     }
     if (_position >= clip.end) _position = clip.start;
-    if (isDemo) {
-      _demoVideoController.setPlaybackRate(0.8);
-      _demoVideoController.play();
-    }
     setState(() {
-      _playbackStreamStart = _position;
-      _playbackGeneration++;
       _playing = true;
     });
-    final tick = Duration(milliseconds: isDemo ? 100 : 200);
-    final delta = isDemo
-        ? tick.inMilliseconds / 1000 * _demoVideoController.playbackRate
-        : tick.inMilliseconds / 1000;
-    _playTimer = Timer.periodic(tick, (timer) {
-      if (!mounted || _position + delta >= clip.end) {
+    final clock = Stopwatch()..start();
+    final start = _position;
+    _playTimer = Timer.periodic(const Duration(milliseconds: 100), (timer) {
+      if (!mounted) {
         timer.cancel();
-        if (isDemo) _demoVideoController.pause();
-        if (mounted) {
-          setState(() {
-            _position = _previewPosition(clip);
-            _playbackStreamStart = _position;
-            _playbackGeneration++;
-            _playing = false;
-          });
-        }
         return;
       }
-      setState(() => _position += delta);
+      final t = start + clock.elapsedMicroseconds / 1000000;
+      setState(() {
+        _position = t.clamp(clip.start, clip.end);
+        if (t >= clip.end) {
+          timer.cancel();
+          _playing = false;
+        }
+      });
     });
   }
 
@@ -1431,10 +1508,24 @@ class _TabAnalysisState extends State<TabAnalysis> {
             icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
             tooltip: context.tr(_playing ? 'Pause' : 'Play'),
           ),
+          for (final direction in [-1, 1])
+            IconButton(
+              tooltip: direction < 0 ? 'Lùi 0,05 s' : 'Tiến 0,05 s',
+              icon: Icon(
+                  direction < 0 ? Icons.chevron_left : Icons.chevron_right),
+              onPressed: () {
+                _playTimer?.cancel();
+                setState(() {
+                  _playing = false;
+                  _position =
+                      (value + direction * 0.05).clamp(clip.start, clip.end);
+                });
+              },
+            ),
           SizedBox(
             width: 62,
             child: Text(
-              '${value.toStringAsFixed(1)} s',
+              '${value.toStringAsFixed(2)} s',
               style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
             ),
           ),
@@ -1445,11 +1536,8 @@ class _TabAnalysisState extends State<TabAnalysis> {
               value: value,
               onChanged: (next) {
                 _playTimer?.cancel();
-                if (_useDemoVideos) _demoVideoController.pause();
                 setState(() {
                   _position = next;
-                  _playbackStreamStart = next;
-                  _playbackGeneration++;
                   _playing = false;
                 });
               },
@@ -1474,38 +1562,33 @@ class _TabAnalysisState extends State<TabAnalysis> {
     bool isDemo = false,
   }) {
     final expectedPrefix = '/session-video/$sessionId/';
-    final frontalUrl =
-        clip.frontalUrl.contains(expectedPrefix) ? clip.frontalUrl : '';
-    final sagittalUrl =
-        clip.sagittalUrl.contains(expectedPrefix) ? clip.sagittalUrl : '';
-    return SizedBox(
-      height: _cameraCompact ? 135 : 220,
-      child: Row(
-        children: [
-          Expanded(
-            child: _recordedVideo(
-              isDemo
-                  ? 'VIDEO M\u1eaaU \u00b7 CH\u00cdNH DI\u1ec6N'
-                  : 'CAM 1 \u00b7 CH\u00cdNH DI\u1ec6N',
-              frontalUrl,
-              clip,
-              'frontal',
-              isDemo: isDemo,
-            ),
+    final frontalUrl = isDemo || clip.frontalUrl.startsWith(expectedPrefix)
+        ? clip.frontalUrl
+        : '';
+    final sagittalUrl = isDemo || clip.sagittalUrl.startsWith(expectedPrefix)
+        ? clip.sagittalUrl
+        : '';
+    return Row(
+      children: [
+        Expanded(
+          child: _recordedVideo(
+            'Chính diện',
+            frontalUrl,
+            clip,
+            'frontal',
+            isDemo: isDemo,
           ),
-          Expanded(
-            child: _recordedVideo(
-              isDemo
-                  ? 'VIDEO M\u1eaaU \u00b7 M\u1eb6T PH\u1eb2NG D\u1eccC'
-                  : 'CAM 2 \u00b7 M\u1eb6T PH\u1eb2NG D\u1eccC',
-              sagittalUrl,
-              clip,
-              'sagittal',
-              isDemo: isDemo,
-            ),
+        ),
+        Expanded(
+          child: _recordedVideo(
+            'Mặt phẳng dọc',
+            sagittalUrl,
+            clip,
+            'sagittal',
+            isDemo: isDemo,
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -1523,10 +1606,6 @@ class _TabAnalysisState extends State<TabAnalysis> {
     );
     final frameUrl =
         'http://localhost:8000$framePath?t=${_position.toStringAsFixed(2)}';
-    final streamUrl = 'http://localhost:8000$videoPath'
-        '?start=${_playbackStreamStart.toStringAsFixed(3)}'
-        '&end=${clip.end.toStringAsFixed(3)}'
-        '&loop=false&v=$_playbackGeneration';
     return Container(
       margin: const EdgeInsets.all(10),
       decoration: BoxDecoration(
@@ -1537,14 +1616,18 @@ class _TabAnalysisState extends State<TabAnalysis> {
       child: Stack(
         children: [
           Positioned.fill(
-            child: relativeUrl.isEmpty
-                ? const Center(child: Text('Kh\u00f4ng c\u00f3 video'))
-                : _playing && !isDemo
-                    ? createVideoStreamWidget(streamUrl)
+            child: isDemo
+                ? createVideoFileWidget(
+                    relativeUrl,
+                    controller: _demoVideoController,
+                    streamKey: view,
+                  )
+                : relativeUrl.isEmpty
+                    ? const Center(child: Text('Kh\u00f4ng c\u00f3 video'))
                     : Image.network(
                         frameUrl,
                         fit: BoxFit.contain,
-                        gaplessPlayback: true,
+                        gaplessPlayback: false,
                         errorBuilder: (_, __, ___) => const Center(
                           child: Text(
                             'Không giải mã được video đã lưu',
@@ -1582,21 +1665,6 @@ class _TabAnalysisState extends State<TabAnalysis> {
               ),
             ),
           ),
-          if (isDemo)
-            const Positioned(
-              right: 8,
-              top: 8,
-              child: DecoratedBox(
-                decoration: BoxDecoration(color: Color(0xD9256D85)),
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                  child: Text(
-                    '$_demoArchiveId · 0,8×',
-                    style: TextStyle(color: Colors.white, fontSize: 10),
-                  ),
-                ),
-              ),
-            ),
         ],
       ),
     );
@@ -1625,18 +1693,18 @@ class _TabAnalysisState extends State<TabAnalysis> {
       );
       return;
     }
-    _playTimer?.cancel();
-    setState(() {
-      _selectedId = null;
-      _loadedSessionId = null;
-      _loadedScanCount = null;
-      _position = 0;
-      _playing = false;
-      _useDemoVideos = false;
-      _analysisPanel = _AnalysisPanel.cameraCycles;
-    });
-    provider.selectSession(owner);
-    await _load(owner.id);
+    if (_libraryDialogOpen) Navigator.of(context).pop();
+    // Resolve the chosen archive, not the first clip in its session.
+    try{
+      final data=await const HistoryRepository().load(patient!.id,[owner.id]);
+      if(!mounted||provider.activePatient?.id!=patient.id)return;
+      final row=data.rows.where((r)=>r.archiveId==recording.id&&r.sessionId==owner.id).firstOrNull;
+      if(row==null)throw const FormatException('Bản ghi đã thay đổi.');
+      final full=row.children.where((e)=>e.full);
+      provider.openRecording(full.length==1?full.single:row);
+    }catch(_){
+      if(mounted)AppAlert.show(context,'Không mở được bản ghi. Hãy tải lại Lịch sử.',tone:AppAlertTone.error);
+    }
   }
 
   Widget _clipList(GaitSession session) {

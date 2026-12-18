@@ -1,3 +1,4 @@
+import '../models/recording_history.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -22,8 +23,30 @@ class SessionProvider extends ChangeNotifier {
   int _activeTabIndex = 0;
   int _referenceReplayRequest = 0;
   bool _isLoading = false;
+  bool _patientListUnavailable = false;
   Timer? _recordTimer;
   bool _syncingRecordingStatus = false;
+  int _recordingGeneration = 0;
+  String? _recordingArchiveId, _recordingArchiveSessionId;
+  String? get recordingArchiveId => _recordingArchiveSessionId == _activeSession?.id
+      ? _recordingArchiveId : null;
+  void _bindArchive(String sessionId, dynamic response) {
+    _recordingArchiveSessionId = sessionId;
+    _recordingArchiveId = response is Map ? response['archiveId']?.toString() : null;
+  }
+  final _sinceRecordingStatus = Stopwatch();
+  Map? _cameraFsrSync;
+  Map? get cameraFsrSync => _cameraFsrSync;
+
+  // The status poll runs twice a second. Timestamp a click between polls
+  // from the last backend measurement, never by counting timer callbacks.
+  double? recordingPosition(GaitSession session) {
+    if (!session.isRecording || session.id != _activeSession?.id ||
+        !_sinceRecordingStatus.isRunning || _sinceRecordingStatus.elapsedMilliseconds > 2000) {
+      return null;
+    }
+    return session.recordingElapsedSec + _sinceRecordingStatus.elapsedMicroseconds / 1000000;
+  }
   List<String> _lastRecordingWarnings = const [];
 
   List<Patient> get patients => _patients;
@@ -32,10 +55,32 @@ class SessionProvider extends ChangeNotifier {
   int get activeTabIndex => _activeTabIndex;
   int get referenceReplayRequest => _referenceReplayRequest;
   bool get isLoading => _isLoading;
+  bool get patientListUnavailable => _patientListUnavailable;
   List<String> get lastRecordingWarnings => _lastRecordingWarnings;
 
   // Backward compatible getter for existing widgets
   GaitSession get session => _activeSession ?? GaitSession();
+
+  RecordingSource? analysisRequest;
+  int analysisRequestSerial=0;
+  JsonMap? historyAnchor;
+  bool openRecording(RecordingSource source){
+    final owner=_activePatient?.sessions.where((s)=>s.id==source.sessionId).firstOrNull;
+    if (owner==null||_activePatient?.id!=source.patientId||_activeSession?.isRecording==true||
+      !source.linked||source.end<=source.start||source.data['status']!='complete') {
+      return false;
+    }
+    _activeSession=owner;
+    analysisRequest=source;
+    analysisRequestSerial++;
+    setTabIndex(3);
+    return true;
+  }
+  void anchorHistory(String scanId,int revision){
+    if(_activePatient==null||_activeSession==null)return;
+    historyAnchor={'patientId':_activePatient!.id,'sessionId':_activeSession!.id,'scanId':scanId,'analysisRevision':revision};
+    setTabIndex(4);
+  }
 
   void setTabIndex(int index) {
     _activeTabIndex = index;
@@ -64,6 +109,7 @@ class SessionProvider extends ChangeNotifier {
 
   Future<void> fetchPatients() async {
     _isLoading = true;
+    _patientListUnavailable = false;
     notifyListeners();
     try {
       final response =
@@ -83,6 +129,10 @@ class SessionProvider extends ChangeNotifier {
                 if (_activeSession != null) {
                   final sIndex = _activePatient!.sessions
                       .indexWhere((s) => s.id == _activeSession!.id);
+                  if(sIndex!=-1){
+                    _activePatient!.sessions[sIndex].exercise=_activeSession!.exercise;
+                    _activePatient!.sessions[sIndex].assistiveDevice=_activeSession!.assistiveDevice;
+                  }
                   _activeSession = sIndex != -1
                       ? _activePatient!.sessions[sIndex]
                       : _activePatient!.sessions.last;
@@ -101,8 +151,11 @@ class SessionProvider extends ChangeNotifier {
             _activeSession = null;
           }
         }
+      } else {
+        _patientListUnavailable = true;
       }
     } catch (e) {
+      _patientListUnavailable = true;
       debugPrint('Error fetching patients: $e');
     }
     _isLoading = false;
@@ -154,7 +207,7 @@ class SessionProvider extends ChangeNotifier {
           json['isPracticeMode'] == 1 || json['isPracticeMode'] == true,
       isReference: json['isReference'] == true || json['isReference'] == 1,
       baseline: json['baseline'] != null
-          ? _parseScan(json['baseline'], 'baseline')
+          ? _parseScan(json['baseline'], json['baseline']['scanId']?.toString() ?? 'baseline')
           : null,
       scans: scansList.map((x) => _parseScan(x, x['scanId'] ?? '')).toList(),
     );
@@ -267,7 +320,7 @@ class SessionProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> updatePatientDetails(
+  Future<bool> updatePatientDetails(
       String patientId,
       String name,
       int age,
@@ -304,14 +357,17 @@ class SessionProvider extends ChangeNotifier {
 
       if (response.statusCode == 200) {
         await fetchPatients();
+        return true;
       } else {
         throw Exception("Server phản hồi mã lỗi: ${response.statusCode}");
       }
     } catch (e) {
       debugPrint('Error updating patient: $e');
+      return false;
+    } finally {
+      _isLoading = false;
+      notifyListeners();
     }
-    _isLoading = false;
-    notifyListeners();
   }
 
   Future<void> startNewSession({
@@ -354,6 +410,10 @@ class SessionProvider extends ChangeNotifier {
   }
 
   void selectPatient(Patient patient) {
+    if(_activePatient?.id!=patient.id){
+      historyAnchor=null;
+      analysisRequest=null;
+    }
     _activePatient = patient;
     if (_activePatient!.sessions.isNotEmpty) {
       _activeSession = _activePatient!.sessions.last;
@@ -364,6 +424,7 @@ class SessionProvider extends ChangeNotifier {
   }
 
   void selectSession(GaitSession session) {
+    analysisRequest=null;
     _activeSession = session;
     notifyListeners();
   }
@@ -609,6 +670,8 @@ class SessionProvider extends ChangeNotifier {
         'http://127.0.0.1:8000/recording/start?session_id=${s.id}'
         '&healthy=${patient.healthyLeg.name.toUpperCase()}'
         '&prosthetic=${patient.prostheticLeg.name.toUpperCase()}'
+        '&exercise=${Uri.encodeQueryComponent(s.exercise)}'
+        '&assistive_device=${Uri.encodeQueryComponent(s.assistiveDevice)}'
         '&require_fsr=false',
       ));
       if (response.statusCode != 200) {
@@ -616,11 +679,15 @@ class SessionProvider extends ChangeNotifier {
         return 'Kh\u00f4ng th\u1ec3 b\u1eaft \u0111\u1ea7u ghi: ${response.body}';
       }
       final decoded = jsonDecode(response.body);
+      _bindArchive(s.id, decoded);
       _lastRecordingWarnings = decoded is Map && decoded['warnings'] is List
           ? (decoded['warnings'] as List)
               .map((item) => item.toString())
               .toList(growable: false)
           : const [];
+      _recordingGeneration++;
+      _cameraFsrSync = null;
+      _sinceRecordingStatus.stop();
       s.isRecording = true;
       s.recordingElapsedSec = 0;
       s.playbackSec = 0;
@@ -641,19 +708,24 @@ class SessionProvider extends ChangeNotifier {
     final s = _activeSession;
     if (s == null || _syncingRecordingStatus) return;
     _syncingRecordingStatus = true;
+    final generation = _recordingGeneration;
     try {
       final response = await http
           .get(Uri.parse('http://127.0.0.1:8000/camera-status'))
           .timeout(const Duration(seconds: 2));
-      if (response.statusCode != 200) return;
+      if (generation != _recordingGeneration || s != _activeSession) return;
+      if (response.statusCode != 200) throw Exception('Mất kết nối máy đo');
       final body = jsonDecode(response.body) as Map<String, dynamic>;
       final recording = body['recording'] as Map<String, dynamic>?;
       if (recording == null) return;
       final backendActive = recording['active'] == true;
       final backendSession = recording['sessionId']?.toString() ?? '';
       if (backendActive && backendSession == s.id) {
+        if (recording['archiveId'] != null) _bindArchive(s.id, recording);
         final elapsed = (recording['elapsed'] as num?)?.toDouble() ?? 0.0;
         s.isRecording = true;
+        _cameraFsrSync = body['cameraFsrSync'] as Map?;
+        _sinceRecordingStatus..reset()..start();
         s.recordingElapsedSec = elapsed;
         s.playbackSec = elapsed;
         _recordTimer?.cancel();
@@ -668,7 +740,10 @@ class SessionProvider extends ChangeNotifier {
         notifyListeners();
       }
     } catch (_) {
-      // Keep the last known UI state during a brief backend interruption.
+      if (generation == _recordingGeneration && _cameraFsrSync != null) {
+        _cameraFsrSync = null;
+        notifyListeners();
+      }
     } finally {
       _syncingRecordingStatus = false;
     }
@@ -678,7 +753,10 @@ class SessionProvider extends ChangeNotifier {
     final s = _activeSession;
     if (s == null || !s.isRecording) return null;
     final sessionId = s.id;
-    final elapsed = s.recordingElapsedSec;
+    var elapsed = recordingPosition(s) ?? s.recordingElapsedSec;
+    _recordingGeneration++;
+    _sinceRecordingStatus.stop();
+    _cameraFsrSync = null;
     _recordTimer?.cancel();
     _recordTimer = null;
     s.isRecording = false;
@@ -691,6 +769,7 @@ class SessionProvider extends ChangeNotifier {
         return 'Kh\u00f4ng th\u1ec3 d\u1eebng ghi: ${response.body}';
       }
       final decoded = jsonDecode(response.body);
+      _bindArchive(s.id, decoded);
       _lastRecordingWarnings = decoded is Map && decoded['warnings'] is List
           ? (decoded['warnings'] as List)
               .map((item) => item.toString())
@@ -706,6 +785,9 @@ class SessionProvider extends ChangeNotifier {
             .firstOrNull;
         if (refreshedSession != null) {
           _activeSession = refreshedSession;
+          if (decoded is Map && decoded['durationSec'] is num) {
+            elapsed = (decoded['durationSec'] as num).toDouble();
+          }
           refreshedSession.recordingElapsedSec = elapsed;
           refreshedSession.playbackSec = elapsed;
         }
@@ -729,6 +811,7 @@ class SessionProvider extends ChangeNotifier {
         Uri.parse('http://127.0.0.1:8000/segments-v2/${s.id}'),
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
+          if (recordingArchiveId != null) 'archiveId': recordingArchiveId,
           'startOffsetSec': startSec,
           'endOffsetSec': endSec,
           'scanType': s.isReference ? 'reference_segment' : 'segment',
@@ -768,6 +851,7 @@ class SessionProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _recordingGeneration++;
     _recordTimer?.cancel();
     super.dispose();
   }

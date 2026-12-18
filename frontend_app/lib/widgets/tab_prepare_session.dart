@@ -13,6 +13,7 @@ import '../models/gait_data.dart';
 import '../providers/session_provider.dart';
 import '../theme/app_theme.dart';
 import 'app_alert.dart';
+import 'fsr_calibration_dialog.dart';
 import 'video_stream.dart';
 
 class _CameraRoleSelection {
@@ -43,13 +44,14 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
   late TextEditingController _rightLegController;
   String? _loadedPatientId;
   String _selectedNoteType = 'history';
+  bool _clinicalSectionExpanded = false;
   bool _configuringCamera = false;
   bool _connectingFsr = false;
   bool _backendOnline = false;
   bool _fsrLeftConnected = false;
   bool _fsrRightConnected = false;
-  double? _fsrLeftTotal;
-  double? _fsrRightTotal;
+  bool _fsrLeftZero = false;
+  bool _fsrRightZero = false;
   List<String> _fsrPorts = const [];
   List<String> _fsrConnectedPorts = const [];
   String _fsrError = '';
@@ -127,8 +129,8 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
   Future<void> _refreshFsrStatus() async {
     var leftConnected = false;
     var rightConnected = false;
-    double? leftTotal;
-    double? rightTotal;
+    bool leftZero = false;
+    bool rightZero = false;
     var ports = <String>[];
     var connectedPorts = <String>[];
     var error = '';
@@ -143,8 +145,12 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
         final serial = body['serialStatus'] as Map<String, dynamic>?;
         leftConnected = left?['connected'] == true;
         rightConnected = right?['connected'] == true;
-        leftTotal = (left?['total'] as num?)?.toDouble();
-        rightTotal = (right?['total'] as num?)?.toDouble();
+        if (!mounted) return;
+        final sessionId = context.read<SessionProvider>().activeSession?.id;
+        bool isZeroed(Map? foot) => foot?['zeroApplied'] == true &&
+            (foot?['zeroSessionId'] == null || foot?['zeroSessionId'] == sessionId);
+        leftZero = isZeroed(left);
+        rightZero = isZeroed(right);
         ports = (serial?['ports'] as List?)?.map((item) => '$item').toList() ??
             const [];
         connectedPorts = (serial?['connectedPorts'] as List?)
@@ -159,8 +165,8 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
     if (!mounted ||
         (_fsrLeftConnected == leftConnected &&
             _fsrRightConnected == rightConnected &&
-            _fsrLeftTotal == leftTotal &&
-            _fsrRightTotal == rightTotal &&
+            _fsrLeftZero == leftZero &&
+            _fsrRightZero == rightZero &&
             listEquals(_fsrPorts, ports) &&
             listEquals(_fsrConnectedPorts, connectedPorts) &&
             _fsrError == error)) {
@@ -169,8 +175,8 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
     setState(() {
       _fsrLeftConnected = leftConnected;
       _fsrRightConnected = rightConnected;
-      _fsrLeftTotal = leftTotal;
-      _fsrRightTotal = rightTotal;
+      _fsrLeftZero = leftZero;
+      _fsrRightZero = rightZero;
       _fsrPorts = ports;
       _fsrConnectedPorts = connectedPorts;
       _fsrError = error;
@@ -187,6 +193,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
       if (response.statusCode != 200) {
         throw Exception('Không thể khởi động kết nối FSR: ${response.body}');
       }
+      final connection = jsonDecode(response.body);
       await Future<void>.delayed(const Duration(milliseconds: 900));
       await _refreshFsrStatus();
       if (!mounted) return;
@@ -194,6 +201,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
         context,
         _fsrLeftConnected && _fsrRightConnected
             ? 'Đã nhận dữ liệu lực từ cả hai chân ngay trong AI-ProGait.'
+            : connection is Map && connection['status']=='disabled' ? connection['message'].toString()
             : 'Đã mở kết nối FSR. Hệ thống sẽ tự nhận khi hai tấm bắt đầu gửi dữ liệu.',
         tone: _fsrLeftConnected && _fsrRightConnected
             ? AppAlertTone.success
@@ -454,12 +462,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
   bool get _fsrReady => _fsrLeftConnected && _fsrRightConnected;
 
   String get _fsrReadinessText {
-    String force(double? value) =>
-        value == null ? '—' : value.toStringAsFixed(1);
-    if (_fsrReady) {
-      return 'FSR 2/2 · trái ${force(_fsrLeftTotal)} N · '
-          'phải ${force(_fsrRightTotal)} N';
-    }
+    if (_fsrReady) return 'FSR 2/2 · đã nhận hai chân';
     if (_fsrLeftConnected || _fsrRightConnected) {
       return 'FSR 1/2 · chưa nhận chân '
           '${_fsrLeftConnected ? 'phải' : 'trái'}';
@@ -471,19 +474,22 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
       final portBusy = _fsrError.toLowerCase().contains('access is denied') ||
           _fsrError.toLowerCase().contains('permissionerror');
       return portBusy
-          ? 'Cổng FSR đang bị ứng dụng khác giữ · hãy đóng bản FSR Transmitter cũ'
+          ? 'Cổng FSR đang bị ứng dụng khác giữ · kiểm tra ứng dụng đang mở cổng COM'
           : 'FSR chưa kết nối · $_fsrError';
     }
     return _fsrPorts.isEmpty
-        ? 'Chưa thấy FSR · vẫn có thể quay chỉ với camera'
+        ? 'FSR chưa kết nối · vẫn có thể quay chỉ với camera'
         : 'Đã tìm thấy ${_fsrPorts.join(', ')} · đang kết nối';
   }
+
+  String _formatFsrZero(bool connected, bool zero) =>
+      !connected ? 'Mất kết nối' : zero ? 'Đã zero' : 'Chưa xác nhận zero';
 
   Future<void> _savePatientDetails(SessionProvider provider) async {
     final patient = provider.activePatient;
     if (patient == null) return;
     if (!_formKey.currentState!.validate()) return;
-    await provider.updatePatientDetails(
+    final saved = await provider.updatePatientDetails(
       patient.id,
       patient.name,
       patient.age,
@@ -499,8 +505,10 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
     if (!mounted) return;
     AppAlert.show(
       context,
-      'Đã cập nhật số đo hiệu chuẩn và thông tin lâm sàng.',
-      tone: AppAlertTone.success,
+      saved
+          ? 'Đã cập nhật số đo hiệu chuẩn và thông tin lâm sàng.'
+          : 'Không lưu được hồ sơ. Hãy thử lại.',
+      tone: saved ? AppAlertTone.success : AppAlertTone.error,
     );
   }
 
@@ -567,9 +575,6 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
               configuredSagittal != null &&
               preferredPair.contains(configuredFrontal) &&
               preferredPair.contains(configuredSagittal);
-          // On this workstation index 0 is the laptop webcam. Once both Brio
-          // cameras are present, propose the two external slots even if a
-          // previous one-Brio session had remembered laptop + Brio.
           var frontalIndex = indexes.length >= 3 && !configuredUsesPreferredPair
               ? preferredPair.first
               : configuredFrontal ?? preferredPair.first;
@@ -603,7 +608,9 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                     ? 'CẢNH BÁO: hình tối'
                     : reasons.contains('overexposed')
                         ? 'CẢNH BÁO: cháy sáng'
-                        : 'CẢNH BÁO: hình mờ';
+                        : reasons.contains('too_blurry')
+                            ? 'CẢNH BÁO: hình mờ'
+                            : 'CẢNH BÁO: chất lượng chưa đạt';
             return 'Camera $index · $width×$height · '
                 '${fps.toStringAsFixed(1)} FPS · $qualityLabel';
           }
@@ -628,7 +635,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                           ? 'Đã đề xuất hai camera ngoài theo thứ tự Windows; webcam laptop chỉ dự phòng. Cổng có thể đổi nên hãy xác nhận lại bằng ảnh thử.'
                           : 'Chọn camera cho góc chính diện và mặt phẳng dọc. Có thể đổi ngay trong phiên; hai luồng hình sẽ tạm dừng vài giây khi áp dụng.',
                       style: const TextStyle(
-                          fontSize: 11, color: AppColors.textSecondary),
+                          fontSize: 13, color: AppColors.textSecondary),
                     ),
                     const SizedBox(height: 14),
                     DropdownButtonFormField<int>(
@@ -682,7 +689,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                       value: singleCameraMode,
                       title: const Text(
                         'Chỉ dùng một camera (mặt phẳng dọc)',
-                        style: TextStyle(fontSize: 11),
+                        style: TextStyle(fontSize: 13),
                       ),
                       onChanged: (value) => setDialogState(
                         () => singleCameraMode = value ?? false,
@@ -692,7 +699,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                       const Text(
                         'Hai vai trò phải dùng hai camera khác nhau.',
                         style:
-                            TextStyle(fontSize: 10, color: AppColors.critical),
+                            TextStyle(fontSize: 12, color: AppColors.critical),
                       ),
                   ],
                 ),
@@ -766,6 +773,29 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
     }
   }
 
+  Future<void> _handleStartAcquisition(
+    BuildContext context,
+    SessionProvider provider,
+  ) async {
+    if (!_cameraHardwareReady) {
+      AppAlert.show(
+        context,
+        _cameraReadinessText,
+        tone: AppAlertTone.error,
+      );
+      return;
+    }
+    if (!_camerasReady) {
+      AppAlert.show(
+        context,
+        'Video vẫn được lưu đầy đủ; frame pose chưa đạt sẽ tự bị loại khỏi biểu đồ.',
+        tone: AppAlertTone.warning,
+      );
+    }
+    await _savePatientDetails(provider);
+    provider.setTabIndex(2);
+  }
+
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<SessionProvider>();
@@ -791,7 +821,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
             const SizedBox(height: 8),
             const Text(
               'Vui lòng chọn bệnh nhân hoặc thêm bệnh án mới ở Tab Bệnh nhân.',
-              style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
+              style: TextStyle(color: AppColors.textSecondary, fontSize: 14),
             ),
             const SizedBox(height: 24),
             FilledButton.icon(
@@ -815,294 +845,391 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
       );
     }
 
-    return Padding(
-      padding: const EdgeInsets.all(16.0),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Left column: Camera view alignment check
-          Expanded(
-            flex: 3,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 980;
+
+        return SingleChildScrollView(
+          padding: const EdgeInsets.all(16.0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildTopHeader(context, provider, patient, session),
+              if(session!=null)Wrap(key:ValueKey(session.id),spacing:18,runSpacing:8,children:[
+                SizedBox(width:240,child:DropdownButtonFormField<String>(
+                  isExpanded:true, initialValue:session.exercise,decoration:const InputDecoration(labelText:'Bài đo'),
+                  items:[for(final label in ['','Đi tự nhiên','Đi thẳng','Đi tại chỗ','Đứng thăng bằng'])DropdownMenuItem(value:label,child:Text(label.isEmpty?'Chưa rõ':label))],
+                  onChanged:session.isRecording?null:(s)=>session.exercise=s??'')),
+                SizedBox(width:240,child:DropdownButtonFormField<String>(
+                  isExpanded:true, initialValue:session.assistiveDevice,decoration:const InputDecoration(labelText:'Dụng cụ hỗ trợ'),
+                  items:[for(final label in ['','Không dùng','Gậy','Nạng','Khung tập đi'])DropdownMenuItem(value:label,child:Text(label.isEmpty?'Chưa rõ':label))],
+                  onChanged:session.isRecording?null:(s)=>session.assistiveDevice=s??'')),
+              ]),
+              const SizedBox(height: 14),
+              if (isWide)
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    IconButton(
-                      icon: const Icon(Icons.arrow_back,
-                          color: AppColors.accent, size: 20),
-                      onPressed: () => provider.setTabIndex(0),
-                      tooltip: context.tr('Quay lại Hồ sơ bệnh nhân'),
-                    ),
-                    const SizedBox(width: 8),
                     Expanded(
-                      child: Row(
+                      flex: 3,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          const Flexible(
-                            child: Text(
-                              'Xem trước góc quay Camera & Đo lường sinh học',
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.textPrimary,
-                              ),
-                            ),
-                          ),
-                          if (session?.isReference == true) ...[
-                            const SizedBox(width: 10),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color:
-                                    AppColors.warning.withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(5),
-                                border: Border.all(
-                                  color:
-                                      AppColors.warning.withValues(alpha: 0.55),
-                                ),
-                              ),
-                              child: const Text(
-                                'THU MẪU THAM CHIẾU',
-                                style: TextStyle(
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w700,
-                                  color: AppColors.warning,
-                                ),
-                              ),
-                            ),
-                          ],
+                          _buildCameraDualRow(context, preparationIsActive),
+                          const SizedBox(height: 10),
+                          _buildProstheticGuidanceBar(patient),
+                          const SizedBox(height: 14),
+                          _buildCollapsibleClinicalSection(context, provider, patient),
                         ],
                       ),
                     ),
-                    OutlinedButton.icon(
-                      onPressed:
-                          _configuringCamera ? null : _showCameraSetupDialog,
-                      icon: _configuringCamera
-                          ? const SizedBox(
-                              width: 15,
-                              height: 15,
-                              child:
-                                  CircularProgressIndicator(strokeWidth: 1.8),
-                            )
-                          : const Icon(Icons.video_settings_outlined, size: 17),
-                      label: const Text('CÀI CAMERA'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppColors.accent,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    OutlinedButton.icon(
-                      onPressed: _connectingFsr ? null : _connectFsr,
-                      icon: _connectingFsr
-                          ? const SizedBox(
-                              width: 15,
-                              height: 15,
-                              child:
-                                  CircularProgressIndicator(strokeWidth: 1.8),
-                            )
-                          : Icon(
-                              Icons.sensors_outlined,
-                              size: 17,
-                              color: _fsrReady
-                                  ? AppColors.accentGreen
-                                  : AppColors.accent,
-                            ),
-                      label: Text(_fsrReady ? 'FSR 2/2' : 'CÀI FSR'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: _fsrReady
-                            ? AppColors.accentGreen
-                            : AppColors.accent,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    IconButton.outlined(
-                      onPressed: session == null
-                          ? null
-                          : provider.openReferenceReplayInScan,
-                      icon: const Icon(Icons.play_circle_outline, size: 18),
-                      tooltip: context.tr('Phát mẫu tham chiếu ở màn Scan'),
-                      style: IconButton.styleFrom(
-                        foregroundColor: AppColors.accent,
-                        minimumSize: const Size(38, 38),
-                        maximumSize: const Size(38, 38),
-                        padding: EdgeInsets.zero,
-                      ),
+                    const SizedBox(width: 16),
+                    SizedBox(
+                      width: 320,
+                      child: _buildStatusAndActionRail(context, provider, session),
                     ),
                   ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Chân giả bên ${patient.prostheticLeg == LegSide.left ? 'TRÁI' : 'PHẢI'} phải ở phía gần camera ngang. '
-                  'Chỉ các frame thấy rõ hông–gối–cổ chân với visibility ≥ 0,70 mới được dùng tính góc.',
+                )
+              else ...[
+                _buildCameraDualRow(context, preparationIsActive),
+                const SizedBox(height: 10),
+                _buildProstheticGuidanceBar(patient),
+                const SizedBox(height: 14),
+                _buildStatusAndActionRail(context, provider, session),
+                const SizedBox(height: 14),
+                _buildCollapsibleClinicalSection(context, provider, patient),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildTopHeader(
+    BuildContext context,
+    SessionProvider provider,
+    Patient patient,
+    GaitSession? session,
+  ) {
+    final titleWidget = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          icon: const Icon(Icons.arrow_back, color: AppColors.accent, size: 22),
+          onPressed: () => provider.setTabIndex(0),
+          tooltip: context.tr('Quay lại Hồ sơ người bệnh'),
+        ),
+        const SizedBox(width: 4),
+        const Flexible(
+          child: Text(
+            'Chuẩn bị phiên ghi đo',
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.bold,
+              color: AppColors.textPrimary,
+            ),
+          ),
+        ),
+        if (session?.isReference == true) ...[
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: AppColors.warning.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(
+                color: AppColors.warning.withValues(alpha: 0.55),
+              ),
+            ),
+            child: const Text(
+              'THU MẪU THAM CHIẾU',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: AppColors.warning,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(width: 6),
+        IconButton.outlined(
+          onPressed: session == null ? null : provider.openReferenceReplayInScan,
+          icon: const Icon(Icons.play_circle_outline, size: 20),
+          tooltip: context.tr('Phát mẫu tham chiếu ở màn Scan'),
+          style: IconButton.styleFrom(
+            foregroundColor: AppColors.accent,
+            minimumSize: const Size(36, 36),
+            maximumSize: const Size(36, 36),
+            padding: EdgeInsets.zero,
+          ),
+        ),
+      ],
+    );
+
+    final patientContextBadge = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: AppColors.panel,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.person_outline, size: 16, color: AppColors.accent),
+              const SizedBox(width: 4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 220),
+                child: Text(
+                  patient.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontSize: 12,
-                    color: AppColors.textSecondary,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14,
+                    color: AppColors.textPrimary,
                   ),
                 ),
-                const SizedBox(height: 16),
+              ),
+            ],
+          ),
+          Text(
+            '${patient.age} tuổi · ${patient.heightCm} cm · ${patient.weightKg} kg',
+            style: const TextStyle(fontSize: 13, color: AppColors.textSecondary),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: (patient.prostheticLeg == LegSide.left
+                      ? AppColors.leftLeg
+                      : AppColors.rightLeg)
+                  .withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Text(
+              patient.prostheticLeg == LegSide.left ? 'Giả Trái (L)' : 'Giả Phải (R)',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: patient.prostheticLeg == LegSide.left
+                    ? AppColors.leftLeg
+                    : AppColors.rightLeg,
+              ),
+            ),
+          ),
+          if (session != null)
+            Text(
+              'Phiên: ${session.id.length > 8 ? session.id.substring(0, 8) : session.id}',
+              style: const TextStyle(fontSize: 13, color: AppColors.textSecondary),
+            ),
+        ],
+      ),
+    );
+
+    return Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 12,
+      runSpacing: 8,
+      children: [
+        titleWidget,
+        patientContextBadge,
+      ],
+    );
+  }
+
+  Widget _buildCameraDualRow(
+    BuildContext context,
+    bool preparationIsActive,
+  ) {
+    final camera0 = AspectRatio(
+      aspectRatio: 4 / 3,
+      child: _buildCameraPreview(
+        title: 'Camera chính diện',
+        streamUrl: 'http://localhost:8000/video_feed_0?raw=true',
+        active: preparationIsActive,
+        connected: _camera0Connected,
+        poseDetected: _camera0PoseDetected,
+        captureFps: _camera0CaptureFps,
+        imageReady: _camera0ImageReady,
+        imageReasons: _camera0ImageReasons,
+        overlayLines: const [
+          _LineOverlay(isVertical: true, position: 0.5),
+          _LineOverlay(isVertical: false, position: 0.35),
+        ],
+      ),
+    );
+
+    final camera1 = AspectRatio(
+      aspectRatio: 4 / 3,
+      child: _buildCameraPreview(
+        title: 'Camera ngang',
+        streamUrl: 'http://localhost:8000/video_feed_1?raw=true',
+        active: preparationIsActive,
+        connected: _camera1Connected,
+        poseDetected: _camera1PoseDetected,
+        captureFps: _camera1CaptureFps,
+        imageReady: _camera1ImageReady,
+        imageReasons: _camera1ImageReasons,
+        overlayLines: const [
+          _LineOverlay(isVertical: false, position: 0.5),
+          _LineOverlay(isVertical: false, position: 0.75),
+        ],
+      ),
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 540) {
+          return Row(
+            children: [
+              Expanded(child: camera0),
+              const SizedBox(width: 14),
+              Expanded(child: camera1),
+            ],
+          );
+        } else {
+          return Column(
+            children: [
+              camera0,
+              const SizedBox(height: 12),
+              camera1,
+            ],
+          );
+        }
+      },
+    );
+  }
+
+  Widget _buildProstheticGuidanceBar(Patient patient) {
+    final isLeft = patient.prostheticLeg == LegSide.left;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppColors.panel,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            Icons.info_outline,
+            size: 18,
+            color: isLeft ? AppColors.leftLeg : AppColors.rightLeg,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Chân giả bên ${isLeft ? 'TRÁI' : 'PHẢI'} phải ở phía gần camera ngang. '
+              'Chỉ các frame thấy rõ hông–gối–cổ chân với visibility ≥ 0,70 mới được dùng tính góc.',
+              style: const TextStyle(
+                fontSize: 14,
+                color: AppColors.textSecondary,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatusAndActionRail(
+    BuildContext context,
+    SessionProvider provider,
+    GaitSession? session,
+  ) {
+    final statusColor = !_backendOnline
+        ? AppColors.critical
+        : _camerasReady
+            ? AppColors.accentGreen
+            : _cameraHardwareReady
+                ? AppColors.accent
+                : AppColors.warning;
+
+    final statusIcon = !_backendOnline
+        ? Icons.cloud_off_outlined
+        : _camerasReady
+            ? Icons.check_circle_outline
+            : _cameraHardwareReady
+                ? Icons.info_outline
+                : Icons.warning_amber_rounded;
+
+    final statusTitle = !_backendOnline
+        ? 'BACKEND CHƯA KHỞI ĐỘNG'
+        : _camerasReady
+            ? 'Đủ điều kiện ghi ổn định'
+            : _cameraHardwareReady
+                ? 'Có thể ghi · Pose sàng lọc sau'
+                : 'Chưa đủ điều kiện ghi';
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.panel,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.monitor_heart_outlined, size: 20, color: AppColors.accent),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Trạng thái sẵn sàng',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // Top readiness badge
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: statusColor.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: statusColor.withValues(alpha: 0.35)),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(statusIcon, color: statusColor, size: 24),
+                const SizedBox(width: 10),
                 Expanded(
-                  child: Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Camera View 1 (Front View)
-                      Expanded(
-                        child: _buildCameraPreview(
-                          title: 'Góc chụp trước (Frontal Camera)',
-                          streamUrl:
-                              'http://localhost:8000/video_feed_0?raw=true',
-                          active: preparationIsActive,
-                          connected: _camera0Connected,
-                          poseDetected: _camera0PoseDetected,
-                          captureFps: _camera0CaptureFps,
-                          overlayLines: [
-                            const _LineOverlay(isVertical: true, position: 0.5),
-                            const _LineOverlay(
-                                isVertical: false, position: 0.35),
-                          ],
+                      Text(
+                        statusTitle,
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: statusColor,
+                          fontSize: 15,
                         ),
                       ),
-                      const SizedBox(width: 16),
-                      // Camera View 2 (Sagittal View)
-                      Expanded(
-                        child: _buildCameraPreview(
-                          title: 'Góc chụp ngang (Sagittal Camera)',
-                          streamUrl:
-                              'http://localhost:8000/video_feed_1?raw=true',
-                          active: preparationIsActive,
-                          connected: _camera1Connected,
-                          poseDetected: _camera1PoseDetected,
-                          captureFps: _camera1CaptureFps,
-                          overlayLines: [
-                            const _LineOverlay(
-                                isVertical: false, position: 0.5),
-                            const _LineOverlay(
-                                isVertical: false, position: 0.75),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
-                // Action: Start testing session
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: AppColors.panel,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: AppColors.border),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        _camerasReady
-                            ? Icons.check_circle_outline
-                            : Icons.warning_amber_rounded,
-                        color: _camerasReady
-                            ? AppColors.accent
-                            : AppColors.warning,
-                        size: 24,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _camerasReady
-                                  ? 'Camera đạt điều kiện ghi ổn định'
-                                  : _cameraHardwareReady
-                                      ? 'Có thể quay · pose sẽ được sàng lọc khi phân tích'
-                                      : 'Chưa thể bắt đầu ghi',
-                              style: const TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  color: AppColors.textPrimary,
-                                  fontSize: 14),
-                            ),
-                            Text(
-                              _cameraReadinessText,
-                              style: const TextStyle(
-                                  color: AppColors.textSecondary, fontSize: 12),
-                            ),
-                            const SizedBox(height: 3),
-                            Row(
-                              children: [
-                                Icon(
-                                  Icons.sensors,
-                                  size: 13,
-                                  color: _fsrReady
-                                      ? AppColors.accentGreen
-                                      : AppColors.warning,
-                                ),
-                                const SizedBox(width: 5),
-                                Flexible(
-                                  child: Text(
-                                    _fsrReadinessText,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: _fsrReady
-                                          ? AppColors.accentGreen
-                                          : AppColors.textSecondary,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                      ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: AppColors.accent,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 24, vertical: 16),
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8)),
-                        ),
-                        onPressed: () async {
-                          if (!_cameraHardwareReady) {
-                            AppAlert.show(
-                              context,
-                              _cameraReadinessText,
-                              tone: AppAlertTone.error,
-                            );
-                            return;
-                          }
-                          if (!_camerasReady) {
-                            AppAlert.show(
-                              context,
-                              'Video vẫn được lưu đầy đủ; frame pose chưa đạt sẽ tự bị loại khỏi biểu đồ.',
-                              tone: AppAlertTone.warning,
-                            );
-                          }
-                          await _savePatientDetails(provider);
-                          // Switch to Tab 3 (Scan / Quét & Ghi hình)
-                          provider.setTabIndex(2);
-                        },
-                        icon: const Icon(Icons.play_circle_outline,
-                            color: AppColors.onAccent),
-                        label: Text(
-                          session?.isReference == true
-                              ? 'VÀO THU VIDEO MẪU'
-                              : 'BẮT ĐẦU GHI HÌNH',
-                          style: const TextStyle(
-                              color: AppColors.onAccent,
-                              fontWeight: FontWeight.bold),
+                      const SizedBox(height: 3),
+                      Text(
+                        _cameraReadinessText,
+                        style: const TextStyle(
+                          color: AppColors.textSecondary,
+                          fontSize: 13,
                         ),
                       ),
                     ],
@@ -1111,175 +1238,526 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
               ],
             ),
           ),
-          const SizedBox(width: 20),
-          // Right column: Clinical settings & Notes
-          Expanded(
-            flex: 2,
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-              decoration: BoxDecoration(
-                color: AppColors.panel,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: AppColors.border),
+          const SizedBox(height: 14),
+          const Divider(height: 1, color: AppColors.border),
+          const SizedBox(height: 12),
+          // Camera subsystem info
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.videocam_outlined, size: 18, color: AppColors.accent),
+                  SizedBox(width: 6),
+                  Text(
+                    'Camera',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ],
               ),
-              child: Form(
-                key: _formKey,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text.rich(
-                      TextSpan(
-                        children: [
-                          TextSpan(text: context.tr('Hồ sơ lâm sàng: ')),
-                          TextSpan(text: patient.name),
-                        ],
+              OutlinedButton(
+                key: const ValueKey('prepare-camera-setup-button'),
+                onPressed: _configuringCamera ? null : _showCameraSetupDialog,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppColors.accent,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  minimumSize: const Size(0, 32),
+                ),
+                child: _configuringCamera
+                    ? const SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 1.5),
+                      )
+                    : const Text(
+                        'CÀI CAMERA',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
                       ),
-                      translate: false,
-                      style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.textPrimary),
-                    ),
-                    const SizedBox(height: 12),
-                    // Demographic details
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        _buildPatientDetailChip(
-                            Icons.cake_outlined, '${patient.age} tuổi'),
-                        _buildPatientDetailChip(
-                            Icons.height, '${patient.heightCm} cm'),
-                        _buildPatientDetailChip(
-                            Icons.scale_outlined, '${patient.weightKg} kg'),
-                        _buildPatientDetailChip(
-                            Icons.accessibility_new,
-                            patient.prostheticLeg == LegSide.left
-                                ? 'Giả Trái'
-                                : 'Giả Phải'),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Số đo hiệu chuẩn camera',
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _buildSubStatusRow(
+            label: 'Chính diện',
+            status: _camera0Connected
+                ? '${_camera0CaptureFps.toStringAsFixed(1)} FPS'
+                : 'Chưa nhận',
+            isPositive: _camera0Connected && _camera0PoseDetected,
+          ),
+          _buildSubStatusRow(
+            label: 'Ngang',
+            status: _camera1Connected
+                ? '${_camera1CaptureFps.toStringAsFixed(1)} FPS'
+                : 'Chưa nhận',
+            isPositive: _camera1Connected && _camera1PoseDetected,
+          ),
+          _buildSubStatusRow(
+            label: 'Đồng bộ',
+            status: _singleCameraMode
+                ? 'Đơn cam'
+                : _cameraSyncReady
+                    ? 'Đã ghép'
+                    : 'Chưa ghép',
+            isPositive: _cameraSyncReady,
+          ),
+          const SizedBox(height: 14),
+          const Divider(height: 1, color: AppColors.border),
+          const SizedBox(height: 12),
+          // FSR subsystem info
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.sensors_outlined,
+                      size: 18,
+                      color: _fsrReady ? AppColors.accentGreen : AppColors.accent),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      'Cảm biến FSR',
+                      softWrap: true,
                       style: TextStyle(
                         fontWeight: FontWeight.bold,
-                        fontSize: 13,
-                        color: AppColors.textSecondary,
+                        fontSize: 15,
+                        color: AppColors.textPrimary,
                       ),
                     ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextFormField(
-                            controller: _leftLegController,
-                            decoration: const InputDecoration(
-                              labelText: 'Chân trái (cm)',
-                              hintText: 'Hông–mắt cá',
-                              isDense: true,
-                            ).localized(context),
-                            keyboardType: const TextInputType.numberWithOptions(
-                                decimal: true),
-                            validator: _validateLegLength,
-                          ),
+                  ),
+                ],
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: OutlinedButton(
+                key: const ValueKey('prepare-fsr-setup-button'),
+                onPressed: _connectingFsr ? null : _connectFsr,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _fsrReady ? AppColors.accentGreen : AppColors.accent,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  minimumSize: const Size(0, 32),
+                ),
+                child: _connectingFsr
+                    ? const SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 1.5),
+                      )
+                    : Text(
+                        _fsrReady ? 'FSR 2/2' : 'CÀI FSR',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: _fsrReady ? AppColors.accentGreen : AppColors.accent,
                         ),
-                        const SizedBox(width: 10),
+                      ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _buildSubStatusRow(
+            label: 'Chân Trái',
+            status: _formatFsrZero(_fsrLeftConnected, _fsrLeftZero),
+            isPositive: _fsrLeftConnected && _fsrLeftZero,
+          ),
+          _buildSubStatusRow(
+            label: 'Chân Phải',
+            status: _formatFsrZero(_fsrRightConnected, _fsrRightZero),
+            isPositive: _fsrRightConnected && _fsrRightZero,
+          ),
+          OutlinedButton.icon(
+            key: const ValueKey('prepare-fsr-calibrate'),
+            onPressed: () async {
+              await showDialog<void>(
+                context: context,
+                builder: (_) => FsrCalibrationDialog(sessionId: session?.id),
+              );
+              if (mounted) await _refreshFsrStatus();
+            },
+            icon: const Icon(Icons.tune, size: 17),
+            label: const Text('Hiệu chuẩn FSR'),
+          ),
+          const SizedBox(height: 20),
+          // Primary CTA Button
+          ElevatedButton.icon(
+            key: const ValueKey('prepare-start-acquisition-button'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.accent,
+              foregroundColor: AppColors.onAccent,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              elevation: 1,
+            ),
+            onPressed: () => _handleStartAcquisition(context, provider),
+            icon: const Icon(Icons.play_circle_outline, size: 22),
+            label: Text(
+              session?.isReference == true ? 'VÀO THU VIDEO MẪU' : 'BẮT ĐẦU GHI HÌNH',
+              style: const TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 15,
+                letterSpacing: 0.4,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSubStatusRow({
+    required String label,
+    required String status,
+    required bool isPositive,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 2,
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 14, color: AppColors.textSecondary),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            flex: 3,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: isPositive ? AppColors.accentGreen : AppColors.warning,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    status,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: isPositive ? AppColors.textPrimary : AppColors.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCollapsibleClinicalSection(
+    BuildContext context,
+    SessionProvider provider,
+    Patient patient,
+  ) {
+    return Container(
+      decoration: BoxDecoration(
+        color: AppColors.panel,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Form(
+        key: _formKey,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              key: const ValueKey('prepare-clinical-header'),
+              borderRadius: BorderRadius.circular(12),
+              onTap: () {
+                setState(() {
+                  _clinicalSectionExpanded = !_clinicalSectionExpanded;
+                });
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(Icons.assignment_outlined,
+                            size: 20, color: AppColors.accent),
+                        const SizedBox(width: 8),
                         Expanded(
-                          child: TextFormField(
-                            controller: _rightLegController,
-                            decoration: const InputDecoration(
-                              labelText: 'Chân phải (cm)',
-                              hintText: 'Hông–mắt cá',
-                              isDense: true,
-                            ).localized(context),
-                            keyboardType: const TextInputType.numberWithOptions(
-                                decimal: true),
-                            validator: _validateLegLength,
+                          child: Text(
+                            context.tr(
+                              'Thông tin người bệnh & Ghi chú lâm sàng',
+                            ),
+                            softWrap: true,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: AppColors.textPrimary,
+                            ),
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                    const Divider(color: AppColors.border),
-                    const SizedBox(height: 12),
-                    // Injury History & Goals
-                    const Text('Tiền sử chấn thương & Bệnh lý',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                            color: AppColors.textSecondary)),
                     const SizedBox(height: 6),
-                    TextFormField(
-                      controller: _injuryController,
-                      maxLines: 2,
-                      style: const TextStyle(fontSize: 13),
-                      decoration: InputDecoration(
-                        hintText:
-                            'Nhập thông tin chấn thương, năm phẫu thuật, tình trạng mỏm cụt...',
-                        filled: true,
-                        fillColor: AppColors.sidebar,
-                        border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide.none),
-                      ).localized(context),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text('Mục tiêu phục hồi / Điều chỉnh van',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                            color: AppColors.textSecondary)),
-                    const SizedBox(height: 6),
-                    TextFormField(
-                      controller: _goalsController,
-                      maxLines: 2,
-                      style: const TextStyle(fontSize: 13),
-                      decoration: InputDecoration(
-                        hintText:
-                            'Mục tiêu căn chỉnh van (ví dụ: Giảm khập khiễng, tăng đối xứng lực...)',
-                        filled: true,
-                        fillColor: AppColors.sidebar,
-                        border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide.none),
-                      ).localized(context),
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
+                    Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 10,
+                      runSpacing: 6,
                       children: [
-                        TextButton.icon(
-                          onPressed: () => _savePatientDetails(provider),
-                          icon: const Icon(Icons.save_outlined,
-                              size: 16, color: AppColors.accent),
-                          label: const Text('Lưu hồ sơ & số đo',
-                              style: TextStyle(
-                                  color: AppColors.accent,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold)),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: AppColors.sidebar,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            '${patient.clinicalNotes.length} ghi chú',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _clinicalSectionExpanded ? 'Thu gọn' : 'Mở rộng',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: AppColors.accent,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              _clinicalSectionExpanded
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
+                              color: AppColors.accent,
+                              size: 20,
+                            ),
+                          ],
                         ),
                       ],
                     ),
-                    const Divider(color: AppColors.border),
-                    const SizedBox(height: 8),
-                    // Clinical Notes panel
-                    const Text('Nhật ký Ghi chú Lâm sàng',
-                        style: TextStyle(
+                  ],
+                ),
+              ),
+            ),
+            Visibility(
+              visible: _clinicalSectionExpanded,
+              maintainState: true,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Divider(height: 1, color: AppColors.border),
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Calibration measurements
+                        const Text(
+                          'Số đo hiệu chuẩn camera',
+                          style: TextStyle(
                             fontWeight: FontWeight.bold,
                             fontSize: 14,
-                            color: AppColors.textPrimary)),
-                    const SizedBox(height: 8),
-                    Expanded(
-                      child: patient.clinicalNotes.isEmpty
-                          ? const Center(
-                              child: Text(
-                                'Chưa có ghi chú nào. Hãy thêm ghi chú mới bên dưới.',
-                                style: TextStyle(
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            final leftField = TextFormField(
+                              key: const ValueKey('prepare-left-leg-input'),
+                              controller: _leftLegController,
+                              decoration: const InputDecoration(
+                                labelText: 'Chân trái (cm)',
+                                hintText: 'Hông–mắt cá',
+                                isDense: true,
+                              ).localized(context),
+                              keyboardType: const TextInputType.numberWithOptions(
+                                  decimal: true),
+                              validator: _validateLegLength,
+                            );
+                            final rightField = TextFormField(
+                              key: const ValueKey('prepare-right-leg-input'),
+                              controller: _rightLegController,
+                              decoration: const InputDecoration(
+                                labelText: 'Chân phải (cm)',
+                                hintText: 'Hông–mắt cá',
+                                isDense: true,
+                              ).localized(context),
+                              keyboardType: const TextInputType.numberWithOptions(
+                                  decimal: true),
+                              validator: _validateLegLength,
+                            );
+
+                            if (constraints.maxWidth >= 450) {
+                              return Row(
+                                children: [
+                                  Expanded(child: leftField),
+                                  const SizedBox(width: 12),
+                                  Expanded(child: rightField),
+                                ],
+                              );
+                            } else {
+                              return Column(
+                                children: [
+                                  leftField,
+                                  const SizedBox(height: 10),
+                                  rightField,
+                                ],
+                              );
+                            }
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        Container(
+                          key: const ValueKey('prepare-fsr-readiness-detail'),
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppColors.sidebar,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Icon(Icons.sensors_outlined,
+                                  size: 18, color: AppColors.accent),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  context.tr(_fsrReadinessText),
+                                  softWrap: true,
+                                  style: const TextStyle(
+                                    fontSize: 14,
                                     color: AppColors.textSecondary,
-                                    fontSize: 12),
+                                  ),
+                                ),
                               ),
-                            )
-                          : ListView.builder(
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        // Injury History & Goals
+                        const Text(
+                          'Tiền sử chấn thương & Bệnh lý',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        TextFormField(
+                          key: const ValueKey('prepare-injury-input'),
+                          controller: _injuryController,
+                          maxLines: 2,
+                          style: const TextStyle(fontSize: 14),
+                          decoration: InputDecoration(
+                            hintText:
+                                'Nhập thông tin chấn thương, năm phẫu thuật, tình trạng mỏm cụt...',
+                            filled: true,
+                            fillColor: AppColors.sidebar,
+                            border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide.none),
+                          ).localized(context),
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Mục tiêu phục hồi / Điều chỉnh van',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        TextFormField(
+                          key: const ValueKey('prepare-goals-input'),
+                          controller: _goalsController,
+                          maxLines: 2,
+                          style: const TextStyle(fontSize: 14),
+                          decoration: InputDecoration(
+                            hintText:
+                                'Mục tiêu căn chỉnh van (ví dụ: Giảm khập khiễng, tăng đối xứng lực...)',
+                            filled: true,
+                            fillColor: AppColors.sidebar,
+                            border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide.none),
+                          ).localized(context),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Flexible(
+                              child: TextButton.icon(
+                                onPressed: () => _savePatientDetails(provider),
+                                icon: const Icon(Icons.save_outlined,
+                                    size: 18, color: AppColors.accent),
+                                label: const Text(
+                                  'Lưu hồ sơ & số đo',
+                                  softWrap: true,
+                                  style: TextStyle(
+                                    color: AppColors.accent,
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const Divider(color: AppColors.border),
+                        const SizedBox(height: 8),
+                        // Clinical Notes
+                        const Text(
+                          'Nhật ký Ghi chú Lâm sàng',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 15,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        if (patient.clinicalNotes.isEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            alignment: Alignment.center,
+                            child: const Text(
+                              'Chưa có ghi chú nào. Hãy thêm ghi chú mới bên dưới.',
+                              style: TextStyle(
+                                  color: AppColors.textSecondary, fontSize: 13),
+                            ),
+                          )
+                        else
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxHeight: 180),
+                            child: ListView.builder(
+                              shrinkWrap: true,
                               itemCount: patient.clinicalNotes.length,
                               itemBuilder: (context, index) {
                                 final note = patient.clinicalNotes[index];
@@ -1289,10 +1767,8 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                                   padding: const EdgeInsets.all(8),
                                   decoration: BoxDecoration(
                                     color: isHistory
-                                        ? Colors.blueGrey
-                                            .withValues(alpha: 0.15)
-                                        : Colors.redAccent
-                                            .withValues(alpha: 0.1),
+                                        ? Colors.blueGrey.withValues(alpha: 0.15)
+                                        : Colors.redAccent.withValues(alpha: 0.1),
                                     borderRadius: BorderRadius.circular(8),
                                     border: Border.all(
                                       color: isHistory
@@ -1301,8 +1777,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                                     ),
                                   ),
                                   child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
+                                    crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       Row(
                                         mainAxisAlignment:
@@ -1313,19 +1788,14 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                                                 horizontal: 6, vertical: 2),
                                             decoration: BoxDecoration(
                                               color: isHistory
-                                                  ? Colors.blue
-                                                      .withValues(alpha: 0.2)
-                                                  : Colors.red
-                                                      .withValues(alpha: 0.2),
-                                              borderRadius:
-                                                  BorderRadius.circular(4),
+                                                  ? Colors.blue.withValues(alpha: 0.2)
+                                                  : Colors.red.withValues(alpha: 0.2),
+                                              borderRadius: BorderRadius.circular(4),
                                             ),
                                             child: Text(
-                                              isHistory
-                                                  ? 'TIỀN SỬ'
-                                                  : 'TRIỆU CHỨNG',
+                                              isHistory ? 'TIỀN SỬ' : 'TRIỆU CHỨNG',
                                               style: TextStyle(
-                                                fontSize: 9,
+                                                fontSize: 12,
                                                 fontWeight: FontWeight.bold,
                                                 color: isHistory
                                                     ? Colors.blue[300]
@@ -1336,109 +1806,116 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                                           Text(
                                             _formatTime(note.createdAt),
                                             style: const TextStyle(
-                                                fontSize: 10,
+                                                fontSize: 12,
                                                 color: AppColors.textSecondary),
                                           ),
                                         ],
                                       ),
                                       const SizedBox(height: 6),
-                                      Text(note.content,
-                                          translate: false,
-                                          style: const TextStyle(
-                                              fontSize: 12,
-                                              color: AppColors.textSecondary)),
+                                      Text(
+                                        note.content,
+                                        translate: false,
+                                        style: const TextStyle(
+                                            fontSize: 14,
+                                            color: AppColors.textSecondary),
+                                      ),
                                     ],
                                   ),
                                 );
                               },
                             ),
-                    ),
-                    const SizedBox(height: 8),
-                    // Note inputs
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _noteController,
-                            style: const TextStyle(fontSize: 12),
-                            decoration: InputDecoration(
-                              hintText:
-                                  'Nhập ghi chú hoặc biểu hiện lâm sàng mới...',
-                              filled: true,
-                              fillColor: AppColors.sidebar,
-                              contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 10, vertical: 8),
-                              border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide.none),
-                            ).localized(context),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        DropdownButton<String>(
-                          value: _selectedNoteType,
-                          dropdownColor: AppColors.panel,
-                          underline: const SizedBox(),
-                          items: const [
-                            DropdownMenuItem(
-                                value: 'history',
-                                child: Text('Tiền sử',
-                                    style: TextStyle(fontSize: 12))),
-                            DropdownMenuItem(
-                                value: 'symptom',
-                                child: Text('Triệu chứng',
-                                    style: TextStyle(fontSize: 12))),
-                          ],
-                          onChanged: (val) {
-                            if (val != null) {
-                              setState(() {
-                                _selectedNoteType = val;
-                              });
+                        const SizedBox(height: 8),
+                        // Add note input
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            final inputField = TextField(
+                              key: const ValueKey('prepare-clinical-note-input'),
+                              controller: _noteController,
+                              style: const TextStyle(fontSize: 14),
+                              decoration: InputDecoration(
+                                hintText:
+                                    'Nhập ghi chú hoặc biểu hiện lâm sàng mới...',
+                                filled: true,
+                                fillColor: AppColors.sidebar,
+                                contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 10),
+                                border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(8),
+                                    borderSide: BorderSide.none),
+                              ).localized(context),
+                            );
+
+                            final actions = Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                DropdownButton<String>(
+                                  value: _selectedNoteType,
+                                  dropdownColor: AppColors.panel,
+                                  underline: const SizedBox(),
+                                  items: const [
+                                    DropdownMenuItem(
+                                        value: 'history',
+                                        child: Text('Tiền sử',
+                                            style: TextStyle(fontSize: 13))),
+                                    DropdownMenuItem(
+                                        value: 'symptom',
+                                        child: Text('Triệu chứng',
+                                            style: TextStyle(fontSize: 13))),
+                                  ],
+                                  onChanged: (val) {
+                                    if (val != null) {
+                                      setState(() {
+                                        _selectedNoteType = val;
+                                      });
+                                    }
+                                  },
+                                ),
+                                const SizedBox(width: 6),
+                                IconButton(
+                                  style: IconButton.styleFrom(
+                                    backgroundColor: AppColors.accent,
+                                    shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(8)),
+                                  ),
+                                  onPressed: () => _addClinicalNote(provider),
+                                  icon: const Icon(Icons.add,
+                                      color: AppColors.onAccent, size: 20),
+                                ),
+                              ],
+                            );
+
+                            if (constraints.maxWidth >= 420) {
+                              return Row(
+                                children: [
+                                  Expanded(child: inputField),
+                                  const SizedBox(width: 8),
+                                  actions,
+                                ],
+                              );
+                            } else {
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  inputField,
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.end,
+                                    children: [actions],
+                                  ),
+                                ],
+                              );
                             }
                           },
                         ),
-                        const SizedBox(width: 4),
-                        IconButton(
-                          style: IconButton.styleFrom(
-                            backgroundColor: AppColors.accent,
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8)),
-                          ),
-                          onPressed: () => _addClinicalNote(provider),
-                          icon: const Icon(Icons.add,
-                              color: AppColors.onAccent, size: 18),
-                        ),
                       ],
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildPatientDetailChip(IconData icon, String label) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      decoration: BoxDecoration(
-        color: AppColors.sidebar,
-        border: Border.all(color: AppColors.border),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 13, color: AppColors.accent),
-          const SizedBox(width: 4),
-          Text(label,
-              style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.textPrimary)),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1450,6 +1927,8 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
     required bool connected,
     required bool poseDetected,
     required double captureFps,
+    required bool imageReady,
+    required List<String> imageReasons,
     required List<_LineOverlay> overlayLines,
   }) {
     final statusText = !_backendOnline
@@ -1461,6 +1940,14 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                 : 'OK · ${captureFps.toStringAsFixed(1)} FPS';
     final statusColor =
         connected && poseDetected ? AppColors.accent : AppColors.warning;
+
+    String reasonBadge() {
+      if (imageReasons.contains('too_dark')) return 'HÌNH TỐI';
+      if (imageReasons.contains('overexposed')) return 'CHÁY SÁNG';
+      if (imageReasons.contains('too_blurry')) return 'HÌNH MỜ';
+      return 'CHƯA ĐẠT';
+    }
+
     return Container(
       decoration: BoxDecoration(
         color: AppColors.panel,
@@ -1484,7 +1971,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           color: AppColors.textSecondary,
-                          fontSize: 11,
+                          fontSize: 13,
                         ),
                       ),
                     ),
@@ -1496,7 +1983,7 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
               painter: _GridPainter(overlayLines: overlayLines),
             ),
           ),
-          // Labels & HUD
+          // HUD: Title badge
           Positioned(
             top: 8,
             left: 8,
@@ -1510,42 +1997,63 @@ class _TabPrepareSessionState extends State<TabPrepareSession> {
                 title,
                 style: const TextStyle(
                     color: AppColors.onAccent,
-                    fontSize: 11,
+                    fontSize: 13,
                     fontWeight: FontWeight.bold),
               ),
             ),
           ),
+          // HUD: Image quality warning if not ready
+          if (connected && !imageReady && imageReasons.isNotEmpty)
+            Positioned(
+              top: 8,
+              right: 8,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: AppColors.critical.withValues(alpha: 0.9),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  reasonBadge(),
+                  style: const TextStyle(
+                    color: AppColors.onAccent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          // HUD: Connection and FPS status
           Positioned(
             bottom: 8,
             right: 8,
-            child: Row(
-              children: [
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.85),
-                    borderRadius: BorderRadius.circular(4),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: statusColor.withValues(alpha: 0.85),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    connected && poseDetected
+                        ? Icons.check
+                        : Icons.info_outline,
+                    color: AppColors.onAccent,
+                    size: 12,
                   ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        connected && poseDetected
-                            ? Icons.check
-                            : Icons.info_outline,
-                        color: AppColors.onAccent,
-                        size: 10,
-                      ),
-                      const SizedBox(width: 2),
-                      Text(statusText,
-                          style: const TextStyle(
-                              color: AppColors.onAccent,
-                              fontSize: 9,
-                              fontWeight: FontWeight.bold)),
-                    ],
+                  const SizedBox(width: 3),
+                  Text(
+                    statusText,
+                    style: const TextStyle(
+                      color: AppColors.onAccent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ],

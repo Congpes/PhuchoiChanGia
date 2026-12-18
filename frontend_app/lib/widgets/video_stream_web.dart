@@ -1,10 +1,7 @@
 import 'dart:async';
-import 'dart:ui_web' as ui_web;
 
 import 'package:flutter/material.dart';
 import 'package:web/web.dart' as web;
-
-final Set<String> _registeredViewTypes = <String>{};
 
 class SyncedVideoController extends ChangeNotifier {
   final Map<String, web.HTMLVideoElement> _videos = {};
@@ -27,6 +24,7 @@ class SyncedVideoController extends ChangeNotifier {
       (_) => _synchronize(),
     );
     video.onLoadedMetadata.listen((_) {
+      if (_videos[key] != video) return;
       if (video.duration.isFinite && video.duration > 0) {
         final duration = video.duration.toDouble();
         _durationSeconds = _durationSeconds == 0
@@ -42,6 +40,16 @@ class SyncedVideoController extends ChangeNotifier {
       }
       notifyListeners();
     });
+  }
+
+  void detach(String key, web.HTMLVideoElement video) {
+    if (_videos[key] != video) return;
+    _videos.remove(key);
+    if (_videos.isEmpty) {
+      _ticker?.cancel();
+      _ticker = null;
+      _durationSeconds = 0;
+    }
   }
 
   void _synchronize() {
@@ -125,20 +133,67 @@ class SyncedVideoController extends ChangeNotifier {
 }
 
 Widget createVideoStreamWidget(String url) {
-  final viewType = 'mjpeg-stream-${url.hashCode}';
-  if (_registeredViewTypes.add(viewType)) {
-    ui_web.platformViewRegistry.registerViewFactory(
-      viewType,
-      (int viewId) => web.HTMLImageElement()
-        ..src = url
-        ..style.width = '100%'
-        ..style.height = '100%'
-        ..style.border = 'none'
-        ..style.objectFit = 'contain'
-        ..style.backgroundColor = '#0b1220',
+  return _MjpegStreamView(url: url);
+}
+
+class _MjpegStreamView extends StatefulWidget {
+  const _MjpegStreamView({required this.url});
+
+  final String url;
+
+  @override
+  State<_MjpegStreamView> createState() => _MjpegStreamViewState();
+}
+
+class _MjpegStreamViewState extends State<_MjpegStreamView> {
+  // Request cancellation by replacing the MJPEG source. Detaching an image
+  // alone is not explicit cleanup; an empty URL may fetch the current page.
+  static const _releasedSource =
+      'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+  web.HTMLImageElement? _image;
+
+  void _onElementCreated(Object element) {
+    final image = element as web.HTMLImageElement;
+    // Platform-view creation can complete after this widget has been removed.
+    if (!mounted) {
+      image.src = _releasedSource;
+      return;
+    }
+    _image = image;
+    image
+      ..style.width = '100%'
+      ..style.height = '100%'
+      ..style.border = 'none'
+      ..style.objectFit = 'contain'
+      ..style.backgroundColor = '#0b1220'
+      ..src = widget.url;
+  }
+
+  @override
+  void didUpdateWidget(covariant _MjpegStreamView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _image?.src = widget.url;
+    }
+  }
+
+  @override
+  void dispose() {
+    _image?.src = _releasedSource;
+    _image = null;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Flutter's shared tag factory avoids retaining one factory for every
+    // camera/session URL. Each widget still owns a separate image element.
+    return HtmlElementView.fromTagName(
+      tagName: 'img',
+      onElementCreated: _onElementCreated,
     );
   }
-  return HtmlElementView(viewType: viewType);
 }
 
 Widget createVideoFileWidget(
@@ -146,36 +201,70 @@ Widget createVideoFileWidget(
   SyncedVideoController? controller,
   String? streamKey,
 }) {
-  final controllerId = controller == null ? 0 : identityHashCode(controller);
-  final key = streamKey ?? url;
-  final viewType = 'video-file-${url.hashCode}-$controllerId-${key.hashCode}';
-  if (_registeredViewTypes.add(viewType)) {
-    ui_web.platformViewRegistry.registerViewFactory(
-      viewType,
-      (int viewId) {
-        final video = web.HTMLVideoElement()
-          ..src = url
-          ..autoplay = controller?.isPlaying ?? true
-          ..loop = true
-          ..muted = true
-          ..controls = false
-          ..preload = 'auto'
-          ..style.width = '100%'
-          ..style.height = '100%'
-          ..style.border = 'none'
-          ..style.objectFit = 'contain'
-          ..style.backgroundColor = '#0b1220';
-        video.playbackRate = controller?.playbackRate ?? 1.0;
-        video.setAttribute('playsinline', 'true');
-        controller?.attach(key, video);
-        video.onCanPlay.listen((_) {
-          if (controller?.isPlaying ?? true) {
-            video.play();
-          }
-        });
-        return video;
-      },
-    );
+  return _VideoFileView(
+    key: ValueKey((url, controller, streamKey)),
+    url: url,
+    controller: controller,
+    streamKey: streamKey ?? url,
+  );
+}
+
+class _VideoFileView extends StatefulWidget {
+  const _VideoFileView({
+    super.key,
+    required this.url,
+    required this.controller,
+    required this.streamKey,
+  });
+
+  final String url;
+  final SyncedVideoController? controller;
+  final String streamKey;
+
+  @override
+  State<_VideoFileView> createState() => _VideoFileViewState();
+}
+
+class _VideoFileViewState extends State<_VideoFileView> {
+  web.HTMLVideoElement? _video;
+
+  void _onElementCreated(Object element) {
+    if (!mounted) return;
+    final video = element as web.HTMLVideoElement;
+    final controller = widget.controller;
+    _video = video;
+    video
+      ..autoplay = controller?.isPlaying ?? true
+      ..loop = true
+      ..muted = true
+      ..controls = false
+      ..preload = 'auto'
+      ..style.width = '100%'
+      ..style.height = '100%'
+      ..style.border = 'none'
+      ..style.objectFit = 'contain'
+      ..style.backgroundColor = '#0b1220';
+    video.setAttribute('playsinline', 'true');
+    controller?.attach(widget.streamKey, video);
+    video.playbackRate = controller?.playbackRate ?? 1.0;
+    video.src = widget.url;
   }
-  return HtmlElementView(viewType: viewType);
+
+  @override
+  void dispose() {
+    final video = _video;
+    if (video != null) {
+      widget.controller?.detach(widget.streamKey, video);
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => HtmlElementView.fromTagName(
+        tagName: 'video',
+        onElementCreated: _onElementCreated,
+      );
 }

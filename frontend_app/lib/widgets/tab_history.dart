@@ -1,384 +1,296 @@
+import 'recording_history_workspace.dart';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart' hide Text;
+import 'package:provider/provider.dart';
 
 import '../l10n/app_language.dart';
 import '../l10n/localized_text.dart';
-import 'package:provider/provider.dart';
-
-import 'app_alert.dart';
 import '../models/gait_data.dart';
-
 import '../providers/session_provider.dart';
 import '../theme/app_theme.dart';
-import 'gait_chart.dart';
+import 'comparison_summary.dart';
+import 'history_clearance_card.dart';
+import 'history_comparison_chart.dart';
 
 class TabHistory extends StatefulWidget {
-  const TabHistory({super.key});
+  const TabHistory({super.key, this.useRecordingSources=false});
+  final bool useRecordingSources;
 
   @override
   State<TabHistory> createState() => _TabHistoryState();
 }
 
 class _TabHistoryState extends State<TabHistory> {
-  GaitSession? _selectedSession;
+  String? _selectionPatientId;
+  String? _selectedSessionId;
+  String? _selectedSessionBId;
+  String? _selectedScanAId;
+  String? _selectedScanBId;
 
-  double _getROM(ScanResult? scan, LegSide side) {
-    if (scan == null) return 0.0;
-    final curve = side == LegSide.left ? scan.leftKnee : scan.rightKnee;
-    return curve.maxAngle - curve.minAngle;
+  static String _date(DateTime value) {
+    final local = value.toLocal();
+    String two(int number) => number.toString().padLeft(2, '0');
+    return '${local.year}-${two(local.month)}-${two(local.day)} ${two(local.hour)}:${two(local.minute)}';
   }
 
-  double _getPeakFlexion(ScanResult? scan, LegSide side) {
-    if (scan == null) return 0.0;
-    final curve = side == LegSide.left ? scan.leftKnee : scan.rightKnee;
-    return curve.maxAngle;
+  ScanResult? _scanById(List<ScanResult> scans, String? id) {
+    if (id == null) return null;
+    for (final scan in scans) {
+      if (scan.id == id) return scan;
+    }
+    return null;
   }
 
-  double _getPeakExtension(ScanResult? scan, LegSide side) {
-    if (scan == null) return 0.0;
-    final curve = side == LegSide.left ? scan.leftKnee : scan.rightKnee;
-    return curve.minAngle;
+  GaitSession? _sessionById(List<GaitSession> sessions, String? id) {
+    if (id == null) return null;
+    for (final session in sessions) {
+      if (session.id == id) return session;
+    }
+    return null;
   }
 
-  double _getPelvicSway(ScanResult? scan) {
-    if (scan == null || scan.pelvicTilt == null) return 0.0;
-    return scan.pelvicTilt!.maxAngle - scan.pelvicTilt!.minAngle;
+  double? _metric(ScanResult? scan, String metric, LegSide side) {
+    if (scan == null) return null;
+    final knee = side == LegSide.left ? scan.leftKnee : scan.rightKnee;
+    return switch (metric) {
+      'Tốc độ đi bộ ước tính' => scan.estimatedWalkingSpeedMps,
+      'ROM' => finiteCurveRange(knee),
+      'Góc gập gối lớn nhất' => finiteCurveMaximum(knee),
+      'Góc duỗi gối lớn nhất' => finiteCurveMinimum(knee),
+      'Độ dao động xương chậu' => finiteCurveRange(scan.pelvicTilt),
+      'Nhịp bước' => finiteNumber(scan.cadence),
+      'Chiều dài sải chân' => finiteNumber(scan.strideLength),
+      _ => null,
+    };
   }
 
-  void _showPDFReportDialog(
-      BuildContext context, Patient patient, GaitSession session) {
-    showDialog(
+  List<Widget> _measurementCards(
+    BuildContext context,
+    ScanResult? scanA,
+    ScanResult? scanB,
+    LegSide side, {
+    required double width,
+  }) {
+    const definitions = <(String, String, int)>[
+      ('ROM', '°', 1),
+      ('Góc gập gối lớn nhất', '°', 1),
+      ('Góc duỗi gối lớn nhất', '°', 1),
+      ('Độ dao động xương chậu', '°', 1),
+      ('Nhịp bước', 'bước/phút', 1),
+      ('Chiều dài sải chân', 'm', 2),
+      ('Tốc độ đi bộ ước tính', 'm/s', 2),
+    ];
+    Widget summary((String, String, int) definition) {
+      final card = ComparisonSummary(
+        key: ValueKey('history-metric-${definition.$1}'),
+        metric: definition.$1,
+        before: _metric(scanA, definition.$1, side),
+        after: _metric(scanB, definition.$1, side),
+        unit: definition.$2,
+        precision: definition.$3,
+      );
+      if (definition.$1 == 'Tốc độ đi bộ ước tính') {
+        return Tooltip(
+          message: context.tr(
+              'Nhịp bước × chiều dài sải ước tính / 120. Chiều dài sải được ước tính từ chiều cao và nhịp chuyển động.'),
+          child: card,
+        );
+      }
+      return card;
+    }
+
+    return [
+      for (final definition in definitions)
+        SizedBox(width: width, child: summary(definition)),
+      SizedBox(
+          width: width,
+          child: HistoryClearanceCard(scanA: scanA, scanB: scanB)),
+    ];
+  }
+
+  Widget _notesSection(
+    BuildContext context,
+    ScanResult? scanA,
+    ScanResult? scanB, {
+    bool initiallyExpanded = false,
+  }) {
+    final notes = <(String, ScanResult)>[
+      if (scanA?.actualAdjustmentNotes.trim().isNotEmpty == true)
+        ('Lần đo A', scanA!),
+      if (scanB?.actualAdjustmentNotes.trim().isNotEmpty == true)
+        ('Lần đo B', scanB!),
+    ];
+    return Card(
+      child: ExpansionTile(
+        key: const ValueKey('history-notes'),
+        initiallyExpanded: initiallyExpanded,
+        title: const Text('Ghi chú kỹ thuật viên',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        children: notes.isEmpty
+            ? [
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Chưa có ghi chú được lưu.',
+                      style: TextStyle(color: AppColors.textSecondary)),
+                ),
+              ]
+            : [
+                for (final note in notes) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(note.$1,
+                        style: const TextStyle(fontWeight: FontWeight.w600)),
+                  ),
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(note.$2.actualAdjustmentNotes,
+                        translate: false, style: const TextStyle(height: 1.4)),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+              ],
+      ),
+    );
+  }
+
+  String _scanOptionLabel(BuildContext context, ScanResult scan) {
+    final date = scan.recordedAt == null
+        ? context.tr('Chưa có ngày ghi')
+        : _date(scan.recordedAt!);
+    final label = scan.label.trim().isEmpty ? scan.id : scan.label.trim();
+    return '$label · ${scan.id} · $date';
+  }
+
+  Widget _selector<T>({
+    required BuildContext context,
+    required String keyName,
+    required String label,
+    required T? value,
+    required List<DropdownMenuItem<T>> items,
+    required ValueChanged<T?>? onChanged,
+    String? hint,
+  }) {
+    return InputDecorator(
+      decoration: InputDecoration(
+        labelText: context.tr(label),
+        border: const OutlineInputBorder(),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<T>(
+          key: ValueKey(keyName),
+          value: value,
+          isExpanded: true,
+          menuMaxHeight: 420,
+          itemHeight: null,
+          hint: hint == null ? null : Text(hint),
+          items: items,
+          onChanged: onChanged,
+        ),
+      ),
+    );
+  }
+
+  Widget _scanSelector(
+    BuildContext context, {
+    required List<ScanResult> scans,
+    required String keyName,
+    required String label,
+    required ScanResult? selected,
+    required String? counterpartId,
+    required ValueChanged<String?> onChanged,
+  }) {
+    return _selector<String>(
       context: context,
-      builder: (context) {
-        final scan1 = session.scan1;
-        final scan2 = session.scan2;
-        final side = patient.prostheticLeg;
-
-        return AlertDialog(
-          backgroundColor: AppColors.panel,
-          title: const Row(
-            children: [
-              Icon(Icons.picture_as_pdf, color: AppColors.critical),
-              SizedBox(width: 8),
-              Text('Xuất Báo Cáo Lâm Sàng (PDF)',
-                  style: TextStyle(fontWeight: FontWeight.bold)),
-            ],
+      keyName: keyName,
+      label: label,
+      value: selected?.id,
+      hint: context.tr('Chọn lần đo'),
+      items: [
+        for (final scan in scans)
+          DropdownMenuItem<String>(
+            value: scan.id,
+            enabled: scan.id != counterpartId,
+            child: Tooltip(
+              message: _scanOptionLabel(context, scan),
+              child: Text(_scanOptionLabel(context, scan),
+                  translate: false,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 14)),
+            ),
           ),
-          content: SizedBox(
-            width: 650,
+      ],
+      onChanged: scans.isEmpty ? null : onChanged,
+    );
+  }
+
+  void _openReport(
+    BuildContext context,
+    Patient patient,
+    GaitSession session,
+    GaitSession sessionB,
+    ScanResult? scanA,
+    ScanResult? scanB,
+  ) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final sideLabel =
+            context.tr(patient.prostheticLeg == LegSide.left ? 'Trái' : 'Phải');
+        return AlertDialog(
+          title: const Text('Bản xem trước',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760, maxHeight: 560),
             child: SingleChildScrollView(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Center(
-                    child: Text(
-                      'AI-PROGAIT CLINICAL REPORT',
-                      style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.accent,
-                          letterSpacing: 1.0),
-                    ),
-                  ),
+                  Text('${context.tr('Người bệnh')}: ${patient.name}',
+                      translate: false),
                   const SizedBox(height: 4),
-                  const Center(
-                    child: Text(
-                      'Hệ Thống Phân Tích & Căn Chỉnh Dáng Đi Sinh Học',
-                      style: TextStyle(
-                          fontSize: 11, color: AppColors.textSecondary),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  const Divider(),
-                  const SizedBox(height: 8),
-                  Text.rich(
-                    TextSpan(
-                      children: [
-                        TextSpan(text: context.tr('BỆNH NHÂN: ')),
-                        TextSpan(text: patient.name),
-                      ],
-                    ),
-                    translate: false,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
                   Text(
-                      'Tuổi: ${patient.age} | Chiều cao: ${patient.heightCm}cm | Cân nặng: ${patient.weightKg}kg'),
+                      '${context.tr('Phiên A')}: ${session.id} · ${_date(session.createdAt)}',
+                      translate: false),
                   Text(
-                      'Chân lành sinh học: ${patient.healthyLeg == LegSide.left ? 'Trái' : 'Phải'}'),
-                  Text(
-                      'Chân giả lắp đặt: ${side == LegSide.left ? 'Trái' : 'Phải'}'),
-                  const SizedBox(height: 12),
-                  Text(
-                      'Phiên kiểm định: ${session.id} (Tạo ngày: ${session.createdAt.toLocal().toString().substring(0, 16)})'),
-                  const SizedBox(height: 16),
-                  const Divider(),
-                  const SizedBox(height: 8),
-                  const Text('BẢNG ĐỐI CHIẾU SO SÁNH TRƯỚC VÀ SAU CĂN CHỈNH',
-                      style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
-                          color: AppColors.accent)),
-                  const SizedBox(height: 12),
-                  Table(
-                    border: TableBorder.all(color: AppColors.border),
-                    children: [
-                      const TableRow(
-                        decoration: BoxDecoration(color: AppColors.sidebar),
-                        children: [
-                          Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Chỉ số khớp chân giả',
-                                  style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 11))),
-                          Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Chuẩn Lành',
-                                  style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 11))),
-                          Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Trước chỉnh (Scan #1)',
-                                  style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 11))),
-                          Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Sau chỉnh (Scan #2)',
-                                  style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 11))),
-                        ],
-                      ),
-                      TableRow(
-                        children: [
-                          const Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('ROM Gập duỗi gối',
-                                  style: TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getROM(session.baseline, side == LegSide.left ? LegSide.right : LegSide.left).toStringAsFixed(0)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getROM(scan1, side).toStringAsFixed(0)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getROM(scan2, side).toStringAsFixed(0)}°',
-                                  style: const TextStyle(
-                                      fontSize: 11,
-                                      color: AppColors.accentGreen,
-                                      fontWeight: FontWeight.bold))),
-                        ],
-                      ),
-                      TableRow(
-                        children: [
-                          const Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Góc gập lớn nhất (Flexion)',
-                                  style: TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPeakFlexion(session.baseline, side == LegSide.left ? LegSide.right : LegSide.left).toStringAsFixed(0)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPeakFlexion(scan1, side).toStringAsFixed(0)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPeakFlexion(scan2, side).toStringAsFixed(0)}°',
-                                  style: const TextStyle(
-                                      fontSize: 11,
-                                      color: AppColors.accentGreen,
-                                      fontWeight: FontWeight.bold))),
-                        ],
-                      ),
-                      TableRow(
-                        children: [
-                          const Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Góc duỗi thẳng nhất (Extension)',
-                                  style: TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPeakExtension(session.baseline, side == LegSide.left ? LegSide.right : LegSide.left).toStringAsFixed(0)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPeakExtension(scan1, side).toStringAsFixed(0)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPeakExtension(scan2, side).toStringAsFixed(0)}°',
-                                  style: const TextStyle(
-                                      fontSize: 11,
-                                      color: AppColors.accentGreen,
-                                      fontWeight: FontWeight.bold))),
-                        ],
-                      ),
-                      TableRow(
-                        children: [
-                          const Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Độ dao động hông (Pelvic Sway)',
-                                  style: TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPelvicSway(session.baseline).toStringAsFixed(1)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPelvicSway(scan1).toStringAsFixed(1)}°',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${_getPelvicSway(scan2).toStringAsFixed(1)}°',
-                                  style: const TextStyle(
-                                      fontSize: 11,
-                                      color: AppColors.accentGreen,
-                                      fontWeight: FontWeight.bold))),
-                        ],
-                      ),
-                      TableRow(
-                        children: [
-                          const Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Nhịp bước (Cadence)',
-                                  style: TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${session.baseline?.cadence?.toStringAsFixed(0) ?? "N/A"} b/p',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${scan1?.cadence?.toStringAsFixed(0) ?? "N/A"} b/p',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${scan2?.cadence?.toStringAsFixed(0) ?? "N/A"} b/p',
-                                  style: const TextStyle(
-                                      fontSize: 11,
-                                      color: AppColors.accentGreen,
-                                      fontWeight: FontWeight.bold))),
-                        ],
-                      ),
-                      TableRow(
-                        children: [
-                          const Padding(
-                              padding: EdgeInsets.all(8),
-                              child: Text('Sải chân ước tính (Stride Length)',
-                                  style: TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${session.baseline?.strideLength?.toStringAsFixed(2) ?? "N/A"} m',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${scan1?.strideLength?.toStringAsFixed(2) ?? "N/A"} m',
-                                  style: const TextStyle(fontSize: 11))),
-                          Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Text(
-                                  '${scan2?.strideLength?.toStringAsFixed(2) ?? "N/A"} m',
-                                  style: const TextStyle(
-                                      fontSize: 11,
-                                      color: AppColors.accentGreen,
-                                      fontWeight: FontWeight.bold))),
-                        ],
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  const Text('CHI TIẾT TINH CHỈNH KỸ THUẬT',
-                      style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
-                          color: AppColors.accent)),
-                  const SizedBox(height: 8),
-                  if (scan1 != null) ...[
+                      '${context.tr('Phiên B')}: ${sessionB.id} · ${_date(sessionB.createdAt)}',
+                      translate: false),
+                  Text('${context.tr('Gối chân giả')}: $sideLabel',
+                      translate: false),
+                  if (scanA != null)
                     Text(
-                        '• Căn chỉnh cơ khí thực tế: nới lỏng khớp thêm ${scan1.actualAdjustmentDegrees.toStringAsFixed(0)}°',
-                        style: const TextStyle(fontSize: 11)),
+                        '${context.tr('Lần đo A')}: ${_scanOptionLabel(context, scanA)}',
+                        translate: false),
+                  if (scanB != null)
                     Text(
-                        '• Ghi chú kỹ thuật viên: ${scan1.actualAdjustmentNotes.isNotEmpty ? scan1.actualAdjustmentNotes : "Không ghi nhận."}',
-                        style: const TextStyle(
-                            fontSize: 11,
-                            fontStyle: FontStyle.italic,
-                            color: AppColors.textSecondary)),
+                        '${context.tr('Lần đo B')}: ${_scanOptionLabel(context, scanB)}',
+                        translate: false),
+                  const SizedBox(height: 16),
+                  for (final card in _measurementCards(
+                    context,
+                    scanA,
+                    scanB,
+                    patient.prostheticLeg,
+                    width: 560,
+                  )) ...[
+                    card,
+                    const SizedBox(height: 8),
                   ],
-                  const SizedBox(height: 24),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: AppColors.accentGreen.withValues(alpha: 0.1),
-                      border: Border.all(
-                          color: AppColors.accentGreen.withValues(alpha: 0.3)),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.verified,
-                            color: AppColors.accentGreen, size: 20),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            scan2 != null
-                                ? 'Phân tích: Biên độ vận động gập gối (ROM) chân giả sau chỉnh sửa đã tăng rõ rệt từ ${_getROM(scan1, side).toStringAsFixed(0)}° lên ${_getROM(scan2, side).toStringAsFixed(0)}° (tiệm cận mức chân lành ${_getROM(session.baseline, side == LegSide.left ? LegSide.right : LegSide.left).toStringAsFixed(0)}°). Dao động pelvic sway giảm tương ứng từ ${_getPelvicSway(scan1).toStringAsFixed(1)}° xuống ${_getPelvicSway(scan2).toStringAsFixed(1)}°, cho thấy bệnh nhân giảm thiểu dáng đi khập khiễng lệch hông rõ rệt.'
-                                : 'Đã ghi nhận dữ liệu lâm sàng thành công. Cần thực hiện scan lần 2 sau khi vặn cơ khí để hiển thị báo cáo đối chiếu đầy đủ.',
-                            style: const TextStyle(
-                                fontSize: 11,
-                                color: AppColors.textPrimary,
-                                height: 1.4),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                  _notesSection(context, scanA, scanB, initiallyExpanded: true),
                 ],
               ),
             ),
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('ĐÓNG',
-                  style: TextStyle(color: AppColors.textSecondary)),
-            ),
-            FilledButton.icon(
-              onPressed: () {
-                Navigator.of(context).pop();
-                AppAlert.show(
-                  context,
-                  'Đang kết nối máy in để xuất bản báo cáo PDF...',
-                  tone: AppAlertTone.info,
-                );
-              },
-              icon: const Icon(Icons.print, size: 16),
-              label: const Text('IN / XUẤT BÁO CÁO'),
-              style: FilledButton.styleFrom(
-                backgroundColor: AppColors.accent,
-                foregroundColor: AppColors.onAccent,
-              ),
+              key: const ValueKey('history-report-close'),
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Đóng'),
             ),
           ],
         );
@@ -386,459 +298,395 @@ class _TabHistoryState extends State<TabHistory> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final provider = context.watch<SessionProvider>();
-    final patient = provider.activePatient;
-
-    if (patient == null) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Icons.person_search_outlined,
-                size: 64, color: AppColors.textSecondary),
-            const SizedBox(height: 16),
-            const Text(
-              'Chưa chọn bệnh nhân',
-              style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 16,
-                  color: AppColors.textPrimary),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Vui lòng chọn bệnh nhân ở Tab Bệnh nhân để xem lịch sử khám.',
-              style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
-            ),
-            const SizedBox(height: 24),
-            FilledButton.icon(
-              onPressed: () => provider.setTabIndex(0),
-              icon: const Icon(Icons.people_outline, color: AppColors.onAccent),
-              label: const Text(
-                'QUAY LẠI HỒ SƠ BỆNH NHÂN',
-                style: TextStyle(
-                    color: AppColors.onAccent, fontWeight: FontWeight.bold),
-              ),
-              style: FilledButton.styleFrom(
-                backgroundColor: AppColors.accent,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8)),
+  Widget _emptyState(
+    BuildContext context,
+    String message,
+    SessionProvider provider,
+  ) =>
+      Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 600),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.history, size: 40, color: AppColors.accent),
+                  const SizedBox(height: 12),
+                  Text(message,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 16)),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: () => provider.setTabIndex(0),
+                    icon: const Icon(Icons.people_outline),
+                    label: const Text('Đến Hồ sơ'),
+                  ),
+                ],
               ),
             ),
-          ],
+          ),
         ),
       );
+
+  @override
+  Widget build(BuildContext context) {
+    if(widget.useRecordingSources)return const RecordingHistoryWorkspace();
+    final provider = context.watch<SessionProvider>();
+    final patient = provider.activePatient;
+    if (patient == null) {
+      return _emptyState(context, 'Chưa chọn người bệnh.', provider);
     }
 
     final sessions = patient.sessions;
+    final samePatient = _selectionPatientId == patient.id;
+    final rememberedSession = samePatient ? _selectedSessionId : null;
+    final session = _sessionById(sessions, rememberedSession) ??
+        _sessionById(sessions, provider.activeSession?.id) ??
+        (sessions.isNotEmpty ? sessions.last : null);
+    if (session == null) {
+      return _emptyState(context, 'Người bệnh này chưa có phiên đo.', provider);
+    }
 
-    if (sessions.isEmpty) {
-      return const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.history_toggle_off,
-                size: 64, color: AppColors.textSecondary),
-            SizedBox(height: 16),
-            Text('Chưa có lịch sử phiên khám nào',
-                style: TextStyle(fontWeight: FontWeight.bold)),
-            SizedBox(height: 8),
-            Text('Vui lòng tạo phiên khám mới ở Tab Bệnh nhân.',
-                style: TextStyle(color: AppColors.textSecondary, fontSize: 13)),
-          ],
-        ),
+    final sessionB =
+        _sessionById(sessions, samePatient ? _selectedSessionBId : null) ??
+            session;
+    final sameSession = session.id == sessionB.id;
+    final scans = session.scans;
+    final rememberedA = samePatient && rememberedSession == session.id
+        ? _scanById(scans, _selectedScanAId)
+        : null;
+    final rememberedB = samePatient && _selectedSessionBId == sessionB.id
+        ? _scanById(sessionB.scans, _selectedScanBId)
+        : null;
+    final scanA = rememberedA ??
+        scans.cast<ScanResult?>().firstWhere(
+              (scan) =>
+                  scan != null && (!sameSession || scan.id != rememberedB?.id),
+              orElse: () => null,
+            );
+    final scanB =
+        rememberedB != null && (!sameSession || rememberedB.id != scanA?.id)
+            ? rememberedB
+            : sessionB.scans.cast<ScanResult?>().firstWhere(
+                  (scan) =>
+                      scan != null && (!sameSession || scan.id != scanA?.id),
+                  orElse: () => null,
+                );
+
+    if (_selectionPatientId != patient.id ||
+        _selectedSessionId != session.id ||
+        _selectedSessionBId != sessionB.id ||
+        _selectedScanAId != scanA?.id ||
+        _selectedScanBId != scanB?.id) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            context.read<SessionProvider>().activePatient?.id != patient.id) {
+          return;
+        }
+        if (_selectionPatientId == patient.id &&
+            _selectedSessionId == session.id &&
+            _selectedSessionBId == sessionB.id &&
+            _selectedScanAId == scanA?.id &&
+            _selectedScanBId == scanB?.id) {
+          return;
+        }
+        setState(() {
+          _selectionPatientId = patient.id;
+          _selectedSessionId = session.id;
+          _selectedSessionBId = sessionB.id;
+          _selectedScanAId = scanA?.id;
+          _selectedScanBId = scanB?.id;
+        });
+      });
+    }
+
+    final selectedSide = patient.prostheticLeg;
+    final curveA = scanA == null
+        ? null
+        : selectedSide == LegSide.left
+            ? scanA.leftKnee
+            : scanA.rightKnee;
+    final curveB = scanB == null
+        ? null
+        : selectedSide == LegSide.left
+            ? scanB.leftKnee
+            : scanB.rightKnee;
+
+    return LayoutBuilder(builder: (context, constraints) {
+      final wide = constraints.maxWidth >= 1200;
+      final contentWidth = math.max(0.0, constraints.maxWidth - 48);
+      final sideLabel =
+          context.tr(selectedSide == LegSide.left ? 'Trái' : 'Phải');
+      final summaryCards = _measurementCards(
+        context,
+        scanA,
+        scanB,
+        selectedSide,
+        width: wide
+            ? 352
+            : contentWidth >= 600
+                ? (contentWidth - 16) / 2
+                : contentWidth,
       );
-    }
 
-    // Default select last session if none selected
-    _selectedSession ??= sessions.last;
-
-    // Verify if selected session still belongs to current patient
-    final containsSelected = sessions.any((s) => s.id == _selectedSession!.id);
-    if (!containsSelected) {
-      _selectedSession = sessions.last;
-    }
-
-    final session = _selectedSession!;
-    final scan1 = session.scan1;
-    final scan2 = session.scan2;
-    final hasComparison = session.scans.length >= 2;
-
-    GaitCycleCurve? curveBefore;
-    GaitCycleCurve? curveAfter;
-    String jointTitle = 'Khớp gối chân giả (Knee Angle)';
-    final side = patient.prostheticLeg;
-
-    if (side == LegSide.left) {
-      curveBefore = scan1?.leftKnee;
-      curveAfter = scan2?.leftKnee;
-      jointTitle = 'Gập duỗi khớp gối trái (Trái - L)';
-    } else {
-      curveBefore = scan1?.rightKnee;
-      curveAfter = scan2?.rightKnee;
-      jointTitle = 'Gập duỗi khớp gối phải (Phải - R)';
-    }
-
-    return Row(
-      children: [
-        // Left Column: List of historical sessions
-        Container(
-          width: 280,
-          decoration: const BoxDecoration(
-            color: AppColors.sidebar,
-            border: Border(right: BorderSide(color: AppColors.border)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Padding(
-                padding: EdgeInsets.all(16),
-                child: Text(
-                  'Lịch sử phiên khám',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                ),
-              ),
-              const Divider(height: 1),
-              Expanded(
-                child: ListView.separated(
-                  itemCount: sessions.length,
-                  separatorBuilder: (context, index) =>
-                      const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final s = sessions[index];
-                    final isSelected = s.id == session.id;
-                    return ListTile(
-                      selected: isSelected,
-                      selectedTileColor:
-                          AppColors.accent.withValues(alpha: 0.1),
-                      title: Text(
-                        'Phiên khám: ${s.id}',
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 13),
-                      ),
-                      subtitle: Text(
-                        'Ngày: ${s.createdAt.toLocal().toString().substring(0, 10)} | Scans: ${s.scans.length}',
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                      leading: Icon(
-                        Icons.insights,
-                        color: isSelected
-                            ? AppColors.accent
-                            : AppColors.textSecondary,
-                      ),
-                      onTap: () {
-                        setState(() {
-                          _selectedSession = s;
-                        });
-                      },
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        // Right Column: Comparative Dashboard
-        Expanded(
-          child: Container(
-            color: AppColors.background,
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Top Header actions
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Column(
+      return SingleChildScrollView(
+        key: const ValueKey('history-scroll-view'),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1680),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  LayoutBuilder(builder: (context, headerConstraints) {
+                    final title = Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          'KẾT QUẢ SO SÁNH LÂM SÀNG: PHIÊN KHÁM ${session.id}',
-                          style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                              color: AppColors.textPrimary),
+                        Text('Lịch sử',
+                            style: Theme.of(context)
+                                .textTheme
+                                .headlineSmall
+                                ?.copyWith(
+                                  fontSize: 26,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.textPrimary,
+                                )),
+                        const SizedBox(height: 4),
+                        Text('${context.tr('Người bệnh')}: ${patient.name}',
+                            translate: false,
+                            style: const TextStyle(
+                                fontSize: 15, color: AppColors.textSecondary)),
+                      ],
+                    );
+                    final actions = Column(
+                      crossAxisAlignment: headerConstraints.maxWidth < 600
+                          ? CrossAxisAlignment.start
+                          : CrossAxisAlignment.end,
+                      children: [
+                        FilledButton.icon(
+                          key: const ValueKey('history-report-preview'),
+                          onPressed: scanA == null && scanB == null
+                              ? null
+                              : () => _openReport(
+                                    context,
+                                    patient,
+                                    session,
+                                    sessionB,
+                                    scanA,
+                                    scanB,
+                                  ),
+                          icon: const Icon(Icons.article_outlined),
+                          label: const Text('Xem báo cáo'),
                         ),
                         const SizedBox(height: 4),
-                        const Text(
-                          'Mô tả trực quan so sánh Before / After (trước và sau khi căn chỉnh kỹ thuật).',
-                          style: TextStyle(
-                              fontSize: 12, color: AppColors.textSecondary),
+                        const Text('Xuất PDF chưa khả dụng',
+                            style: TextStyle(
+                                fontSize: 12, color: AppColors.textSecondary)),
+                      ],
+                    );
+                    if (headerConstraints.maxWidth < 600) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [title, const SizedBox(height: 12), actions],
+                      );
+                    }
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(child: title),
+                        const SizedBox(width: 16),
+                        actions,
+                      ],
+                    );
+                  }),
+                  const SizedBox(height: 20),
+                  Wrap(spacing: 16, runSpacing: 12, children: [
+                    for (final isA in [true, false])
+                      SizedBox(
+                        width: contentWidth >= 680
+                            ? (math.min(contentWidth, 1632) - 16) / 2
+                            : contentWidth,
+                        child: _selector<String>(
+                          context: context,
+                          keyName: isA
+                              ? 'history-session-selector'
+                              : 'history-session-b-selector',
+                          label: isA ? 'Phiên A' : 'Phiên B',
+                          value: isA ? session.id : sessionB.id,
+                          items: [
+                            for (final item in sessions)
+                              DropdownMenuItem<String>(
+                                value: item.id,
+                                child: Tooltip(
+                                  message:
+                                      '${item.id} · ${_date(item.createdAt)} · ${item.scans.length} ${context.tr('lần đo')}',
+                                  child: Text(
+                                    '${item.id} · ${_date(item.createdAt)} · ${item.scans.length} ${context.tr('lần đo')}',
+                                    translate: false,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 14),
+                                  ),
+                                ),
+                              ),
+                          ],
+                          onChanged: (id) {
+                            if (id == null) return;
+                            setState(() {
+                              _selectionPatientId = patient.id;
+                              if (isA) {
+                                _selectedSessionId = id;
+                                _selectedScanAId = null;
+                              } else {
+                                _selectedSessionBId = id;
+                                _selectedScanBId = null;
+                              }
+                            });
+                          },
+                        ),
+                      ),
+                  ]),
+                  const SizedBox(height: 16),
+                  LayoutBuilder(builder: (context, selectorConstraints) {
+                    final selectorWidth = selectorConstraints.maxWidth >= 680
+                        ? (selectorConstraints.maxWidth - 16) / 2
+                        : selectorConstraints.maxWidth;
+                    return Wrap(
+                      spacing: 16,
+                      runSpacing: 12,
+                      children: [
+                        SizedBox(
+                          width: selectorWidth,
+                          child: _scanSelector(
+                            context,
+                            scans: scans,
+                            keyName: 'history-scan-a-selector',
+                            label: 'Lần đo A',
+                            selected: scanA,
+                            counterpartId: sameSession ? scanB?.id : null,
+                            onChanged: (id) => setState(() {
+                              _selectionPatientId = patient.id;
+                              _selectedSessionId = session.id;
+                              _selectedScanAId = id;
+                              _selectedScanBId = scanB?.id;
+                            }),
+                          ),
+                        ),
+                        SizedBox(
+                          width: selectorWidth,
+                          child: _scanSelector(
+                            context,
+                            scans: sessionB.scans,
+                            keyName: 'history-scan-b-selector',
+                            label: 'Lần đo B',
+                            selected: scanB,
+                            counterpartId: sameSession ? scanA?.id : null,
+                            onChanged: (id) => setState(() {
+                              _selectionPatientId = patient.id;
+                              _selectedSessionId = session.id;
+                              _selectedScanAId = scanA?.id;
+                              _selectedScanBId = id;
+                            }),
+                          ),
                         ),
                       ],
-                    ),
-                    FilledButton.icon(
-                      onPressed: () =>
-                          _showPDFReportDialog(context, patient, session),
-                      icon: const Icon(Icons.picture_as_pdf, size: 18),
-                      label: const Text('XUẤT BÁO CÁO (PDF)',
-                          style: TextStyle(fontWeight: FontWeight.bold)),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppColors.critical,
-                        foregroundColor: AppColors.textPrimary,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 20, vertical: 12),
-                      ),
-                    ),
+                    );
+                  }),
+                  const SizedBox(height: 8),
+                  Text('${context.tr('Chân giả')}: $sideLabel',
+                      style: const TextStyle(
+                          fontSize: 15,
+                          color: AppColors.textSecondary,
+                          fontWeight: FontWeight.w500)),
+                  if (scanA == null && scanB == null) ...[
+                    const SizedBox(height: 8),
+                    const Text('Phiên này chưa có lần đo.',
+                        style: TextStyle(color: AppColors.textSecondary)),
+                  ] else if (sameSession && scans.length == 1) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                        'Chọn hai lần đo để xem so sánh. Hiện có một lần đo.',
+                        style: TextStyle(color: AppColors.textSecondary)),
                   ],
-                ),
-                const SizedBox(height: 20),
-
-                // Comparison Cards or Empty State
-                Expanded(
-                  child: hasComparison
-                      ? Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // Overlaid comparison chart
-                            Expanded(
-                              flex: 2,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: const BoxDecoration(
-                                      color: AppColors.panel,
-                                      border: Border(
-                                          bottom: BorderSide(
-                                              color: AppColors.border)),
-                                    ),
-                                    width: double.infinity,
-                                    child: const Row(
-                                      children: [
-                                        Icon(Icons.show_chart,
-                                            color: AppColors.accent, size: 18),
-                                        SizedBox(width: 8),
-                                        Text(
-                                          'Đồ thị so sánh: Trước chỉnh (Đỏ) vs Sau chỉnh (Xanh liền)',
-                                          style: TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 13,
-                                              color: AppColors.accent),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  Expanded(
-                                    child: GaitChart(
-                                      title: jointTitle,
-                                      yAxisLabel: 'Góc khớp gối (°)',
-                                      primaryCurve:
-                                          curveAfter, // solid line (After)
-                                      secondaryCurve:
-                                          curveBefore, // dashed line (Before)
-                                      lineColor: AppColors.accentGreen,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                  const SizedBox(height: 12),
+                  if (wide)
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          flex: 2,
+                          child: SizedBox(
+                            height: 430,
+                            child: HistoryComparisonChart(
+                              key: const ValueKey('history-chart'),
+                              curveA: curveA,
+                              curveB: curveB,
+                              title: context.tr(selectedSide == LegSide.left
+                                  ? 'Gập duỗi khớp gối trái'
+                                  : 'Gập duỗi khớp gối phải'),
                             ),
-                            const SizedBox(width: 16),
-
-                            // Analysis summary side widget
-                            SizedBox(
-                              width: 320,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.all(16),
-                                    decoration: BoxDecoration(
-                                      color: AppColors.panel,
-                                      border:
-                                          Border.all(color: AppColors.border),
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        const Text(
-                                          'ĐỐI CHIẾU CHỈ SỐ ROM',
-                                          style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.bold,
-                                              color: AppColors.textSecondary),
-                                        ),
-                                        const SizedBox(height: 16),
-                                        _buildComparisonRow(
-                                          'ROM Trước (Scan #1)',
-                                          '${_getROM(scan1, side).toStringAsFixed(0)}°',
-                                          color: AppColors.warning,
-                                        ),
-                                        const SizedBox(height: 12),
-                                        _buildComparisonRow(
-                                          'ROM Sau (Scan #2)',
-                                          '${_getROM(scan2, side).toStringAsFixed(0)}°',
-                                          color: AppColors.accentGreen,
-                                        ),
-                                        const SizedBox(height: 12),
-                                        _buildComparisonRow(
-                                          'Góc gập gối max (Sau chỉnh)',
-                                          '${_getPeakFlexion(scan2, side).toStringAsFixed(0)}°',
-                                          color: AppColors.textPrimary,
-                                        ),
-                                        const SizedBox(height: 12),
-                                        _buildComparisonRow(
-                                          'Góc duỗi thẳng max (Sau chỉnh)',
-                                          '${_getPeakExtension(scan2, side).toStringAsFixed(0)}°',
-                                          color: AppColors.textPrimary,
-                                        ),
-                                        const SizedBox(height: 12),
-                                        _buildComparisonRow(
-                                          'Nhịp điệu Cadence (Sau chỉnh)',
-                                          '${scan2?.cadence?.toStringAsFixed(0) ?? "N/A"} b/p',
-                                          color: AppColors.accent,
-                                        ),
-                                        const SizedBox(height: 12),
-                                        _buildComparisonRow(
-                                          'Sải chân ước tính (Sau chỉnh)',
-                                          '${scan2?.strideLength?.toStringAsFixed(2) ?? "N/A"} m',
-                                          color: AppColors.accent,
-                                        ),
-                                        const SizedBox(height: 16),
-                                        const Divider(),
-                                        const SizedBox(height: 12),
-                                        const Text(
-                                            'Ghi chú điều chỉnh thực tế:',
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                color:
-                                                    AppColors.textSecondary)),
-                                        const SizedBox(height: 6),
-                                        Text(
-                                          scan1?.actualAdjustmentNotes
-                                                      .isNotEmpty ==
-                                                  true
-                                              ? scan1!.actualAdjustmentNotes
-                                              : 'Không có ghi chú nào.',
-                                          style: const TextStyle(
-                                              fontSize: 12,
-                                              fontStyle: FontStyle.italic),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(height: 16),
-                                  Expanded(
-                                    child: Container(
-                                      padding: const EdgeInsets.all(16),
-                                      width: double.infinity,
-                                      decoration: BoxDecoration(
-                                        color: AppColors.panel,
-                                        border:
-                                            Border.all(color: AppColors.border),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          const Text(
-                                            'CHẨN ĐOÁN LÂM SÀNG CẢI THIỆN',
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.bold,
-                                                color: AppColors.textSecondary),
-                                          ),
-                                          const SizedBox(height: 12),
-                                          Expanded(
-                                            child: SingleChildScrollView(
-                                              child: Text(
-                                                'Cải thiện dáng đi rõ rệt! Sau khi vặn cơ khí điều chỉnh gối ${_getROM(scan2, side) - _getROM(scan1, side) > 0 ? "nới lỏng" : "khóa lại"} thêm ${scan1?.actualAdjustmentDegrees.toStringAsFixed(0)}°, biên độ gập gối (ROM) đã phục hồi từ ${_getROM(scan1, side).toStringAsFixed(0)}° lên ${_getROM(scan2, side).toStringAsFixed(0)}° (đạt 87% so với chân lành). Biên độ dao động xương chậu (Pelvic sway) sụt giảm mạnh từ ${_getPelvicSway(scan1).toStringAsFixed(1)}° xuống ${_getPelvicSway(scan2).toStringAsFixed(1)}°, chứng minh sự ổn định vùng hông khi bước chân giả và giảm thiểu tối đa hiện tượng đi khập khiễng.',
-                                                style: const TextStyle(
-                                                    fontSize: 12, height: 1.5),
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        )
-                      : Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(32),
-                          decoration: BoxDecoration(
-                            color: AppColors.panel,
-                            border: Border.all(color: AppColors.border),
-                            borderRadius: BorderRadius.circular(8),
                           ),
+                        ),
+                        const SizedBox(width: 16),
+                        SizedBox(
+                          width: 360,
                           child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Icon(Icons.info_outline,
-                                  size: 48, color: AppColors.accent),
-                              const SizedBox(height: 16),
-                              const Text(
-                                'Thiếu dữ liệu so sánh',
-                                style: TextStyle(
-                                    fontWeight: FontWeight.bold, fontSize: 16),
-                              ),
-                              const SizedBox(height: 8),
-                              const SizedBox(
-                                width: 400,
-                                child: Text(
-                                  'Phiên khám này hiện chỉ có 1 lần quét đánh giá. Hãy thực hiện lưu thông số căn chỉnh cơ khí ở Tab Phân Tích, sau đó chọn "Quét Lại (Rescan)" để ghi nhận lần quét số 2.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                      color: AppColors.textSecondary,
-                                      fontSize: 12),
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                              FilledButton.icon(
-                                onPressed: () => provider.setTabIndex(3),
-                                icon: const Icon(Icons.analytics_outlined,
-                                    color: AppColors.onAccent),
-                                label: const Text(
-                                  'ĐẾN TAB PHÂN TÍCH',
-                                  style: TextStyle(
-                                      color: AppColors.onAccent,
-                                      fontWeight: FontWeight.bold),
-                                ),
-                                style: FilledButton.styleFrom(
-                                  backgroundColor: AppColors.accent,
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 20, vertical: 12),
-                                  shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8)),
-                                ),
-                              ),
+                              for (final card in summaryCards) ...[
+                                card,
+                                const SizedBox(height: 8),
+                              ],
                             ],
                           ),
                         ),
-                ),
-              ],
+                      ],
+                    )
+                  else ...[
+                    SizedBox(
+                      height: 430,
+                      child: HistoryComparisonChart(
+                        key: const ValueKey('history-chart'),
+                        curveA: curveA,
+                        curveB: curveB,
+                        title: context.tr(selectedSide == LegSide.left
+                            ? 'Gập duỗi khớp gối trái'
+                            : 'Gập duỗi khớp gối phải'),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 16,
+                      runSpacing: 16,
+                      children: summaryCards,
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  _notesSection(context, scanA, scanB),
+                  const SizedBox(height: 16),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.icon(
+                      key: const ValueKey('history-open-analysis'),
+                      onPressed: () {
+                        provider.selectSession(session);
+                        provider.setTabIndex(3);
+                      },
+                      icon: const Icon(Icons.analytics_outlined),
+                      label: Text(sameSession
+                          ? 'Mở Phân tích cho phiên này'
+                          : 'Mở Phân tích cho phiên A'),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
-      ],
-    );
-  }
-
-  Widget _buildComparisonRow(String label, String value,
-      {required Color color}) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text(label, style: const TextStyle(fontSize: 12)),
-        Text(
-          value,
-          style: TextStyle(
-              fontSize: 13, fontWeight: FontWeight.bold, color: color),
-        ),
-      ],
-    );
+      );
+    });
   }
 }

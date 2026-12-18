@@ -24,7 +24,7 @@ class AnalysisSectionSwitcher extends StatelessWidget {
         'Góc khớp',
         Icons.accessibility_new_outlined,
       ),
-      (AnalysisSection.fsrForce, 'Lực FSR', Icons.sensors_outlined),
+      (AnalysisSection.fsrForce, 'FSI theo vùng', Icons.sensors_outlined),
       (AnalysisSection.balance, 'Thăng bằng', Icons.balance_outlined),
     ];
 

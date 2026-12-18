@@ -4,6 +4,7 @@ import numpy as np
 import math
 import os
 import time
+from measurement_sync import acquisition_time
 import threading
 import json
 import uuid
@@ -26,6 +27,8 @@ from camera_fusion import (
 )
 from pose_identity_lock import PoseIdentityLock
 from performance_metrics import PerformanceMonitor
+from camera_preview import PreviewJpegCache
+from rtm_pose import RtmPose, POSE_MODEL_NAME
 from pose_angle_overlay import draw_joint_angle_labels
 from pose_quality import assess_pose_sample, assess_temporal_consistency
 from stereo_calibration import StereoCalibrationError, StereoCalibrationManager
@@ -58,7 +61,7 @@ CAMERA_READ_FAILURE_LIMIT = int(os.getenv('CAMERA_READ_FAILURE_LIMIT', '30'))
 CAMERA_SYNC_TOLERANCE_MS = float(os.getenv('CAMERA_SYNC_TOLERANCE_MS', '40.0'))
 CAMERA_FRAME_DELAY_SECONDS = float(os.getenv('CAMERA_FRAME_DELAY_SECONDS', '0.005'))
 CAMERA_MAX_REPROJECTION_ERROR_PX = float(os.getenv('CAMERA_MAX_REPROJECTION_ERROR_PX', '8.0'))
-POSE_INPUT_WIDTH = min(1280, max(256, int(os.getenv('CAMERA_POSE_INPUT_WIDTH', '640'))))
+POSE_INPUT_WIDTH = min(1280, max(0, int(os.getenv('CAMERA_POSE_INPUT_WIDTH', '0'))))
 POSE_REACQUIRE_INPUT_WIDTH = min(
     1280,
     max(POSE_INPUT_WIDTH, int(os.getenv('CAMERA_POSE_REACQUIRE_WIDTH', '854'))),
@@ -68,12 +71,13 @@ POSE_REACQUIRE_INTERVAL = min(
     max(2, int(os.getenv('CAMERA_POSE_REACQUIRE_INTERVAL', '8'))),
 )
 POSE_TARGET_FPS = min(30.0, max(8.0, float(os.getenv('CAMERA_POSE_FPS', '12'))))
-POSE_MODEL_COMPLEXITY = min(2, max(0, int(os.getenv('CAMERA_POSE_MODEL_COMPLEXITY', '1'))))
 POSE_DETECTION_CONFIDENCE = min(0.95, max(0.3, float(os.getenv('CAMERA_POSE_DETECTION_CONFIDENCE', '0.50'))))
 POSE_TRACKING_CONFIDENCE = min(0.95, max(0.3, float(os.getenv('CAMERA_POSE_TRACKING_CONFIDENCE', '0.45'))))
-STREAM_TARGET_FPS = min(30.0, max(8.0, float(os.getenv('CAMERA_STREAM_FPS', '20'))))
-STREAM_JPEG_QUALITY = min(92, max(65, int(os.getenv('CAMERA_STREAM_JPEG_QUALITY', '84'))))
-STREAM_MAX_WIDTH = min(1920, max(640, int(os.getenv('CAMERA_STREAM_WIDTH', '1280'))))
+# Preview has its own budget; analysis/calibration and raw archives stay native.
+STREAM_TARGET_FPS = min(30.0, max(8.0, float(os.getenv('CAMERA_STREAM_FPS', '15'))))
+STREAM_JPEG_QUALITY = min(92, max(65, int(os.getenv('CAMERA_STREAM_JPEG_QUALITY', '78'))))
+STREAM_MAX_WIDTH = min(1920, max(640, int(os.getenv('CAMERA_STREAM_WIDTH', '854'))))
+preview_jpeg_cache = PreviewJpegCache()
 CAMERA_REQUEST_WIDTH = min(1920, max(320, int(os.getenv('CAMERA_WIDTH', '1280'))))
 CAMERA_REQUEST_HEIGHT = min(1080, max(240, int(os.getenv('CAMERA_HEIGHT', '720'))))
 # Two simultaneous 720p Brio streams are intentionally requested at 20 FPS:
@@ -134,6 +138,7 @@ live_gait_samples = deque(maxlen=3600)
 live_gait_lock = threading.Lock()
 gait_store_lock = threading.Lock()
 camera_synchronizer = DualCameraSynchronizer(CAMERA_SYNC_TOLERANCE_MS)
+camera_pose_output_lock = threading.Lock()
 stereo_calibration = StereoCalibrationManager(
     os.getenv(
         "CAMERA_STEREO_CALIBRATION_PATH",
@@ -166,8 +171,7 @@ recorded_pose_quality = []
 recorded_foot_tracking = []
 session_markers = []
 
-# MediaPipe Pose Setup. Each capture thread creates its own Pose instance because
-# a single MediaPipe graph must not be processed concurrently by two threads.
+# Scan uses MediaPipe landmark indices for the common overlay and replay format.
 mp_pose = mp.solutions.pose
 
 # Skeleton for gait analysis: intentionally excludes face, elbows, wrists and hands.
@@ -240,13 +244,13 @@ def gait_landmark_mapping(landmarks):
     }
 
 
-def draw_gait_skeleton(frame, landmarks, *, sagittal=False):
+def draw_gait_skeleton(frame, landmarks, *, sagittal=False, model_points=False):
     mapping = gait_landmark_mapping(landmarks)
-    draw_gait_skeleton_mapping(frame, mapping, sagittal=sagittal)
+    draw_gait_skeleton_mapping(frame, mapping, sagittal=sagittal, model_points=model_points)
     return mapping
 
 
-def draw_gait_skeleton_mapping(frame, landmarks, *, sagittal=False):
+def draw_gait_skeleton_mapping(frame, landmarks, *, sagittal=False, model_points=False):
     """Draw only connected, in-frame lower-body segments.
 
     MediaPipe can retain high visibility for a landmark just outside the image
@@ -272,7 +276,8 @@ def draw_gait_skeleton_mapping(frame, landmarks, *, sagittal=False):
         except (TypeError, ValueError):
             continue
         if (
-            score < GAIT_MIN_VISIBILITY_TO_DRAW
+            (not model_points and score < GAIT_MIN_VISIBILITY_TO_DRAW)
+            or not math.isfinite(score)
             or not math.isfinite(x)
             or not math.isfinite(y)
             or x < 0.0
@@ -315,7 +320,7 @@ def draw_gait_skeleton_mapping(frame, landmarks, *, sagittal=False):
                 continue
             score = min(visibility[start_index], visibility[end_index])
             color = side_color(frozenset((start_index, end_index)))
-            if score >= GAIT_HIGH_VISIBILITY:
+            if model_points or score >= GAIT_HIGH_VISIBILITY:
                 cv2.line(
                     frame,
                     start_point,
@@ -355,7 +360,7 @@ def draw_gait_skeleton_mapping(frame, landmarks, *, sagittal=False):
                 *(visibility[index] for index in visible_hips),
             )
             if math.dist(shoulder_center, hip_center) <= height * 0.48:
-                if centre_score >= GAIT_HIGH_VISIBILITY:
+                if model_points or centre_score >= GAIT_HIGH_VISIBILITY:
                     cv2.line(
                         frame,
                         shoulder_center,
@@ -398,7 +403,7 @@ def draw_gait_skeleton_mapping(frame, landmarks, *, sagittal=False):
     for index in rendered_indices:
         point = points[index]
         color = side_color(frozenset((index,)))
-        if visibility[index] >= GAIT_HIGH_VISIBILITY:
+        if model_points or visibility[index] >= GAIT_HIGH_VISIBILITY:
             cv2.circle(frame, point, 6, (20, 20, 20), -1, cv2.LINE_AA)
             cv2.circle(frame, point, 4, color, -1, cv2.LINE_AA)
         else:
@@ -457,23 +462,15 @@ def landmark_positions(landmarks):
 
 
 def create_pose_detector():
-    return mp_pose.Pose(
-        static_image_mode=False,
-        model_complexity=POSE_MODEL_COMPLEXITY,
-        smooth_landmarks=False,
-        enable_segmentation=False,
-        min_detection_confidence=POSE_DETECTION_CONFIDENCE,
-        min_tracking_confidence=POSE_TRACKING_CONFIDENCE,
-    )
+    return RtmPose('x')
 
 
 def prepare_pose_frame(frame, missed_frames=0):
-    """Use periodic higher-detail frames to reacquire a temporarily lost body."""
+    """Use native pixels by default; respect an explicitly limited inference width."""
+    if not POSE_INPUT_WIDTH:
+        return frame
     height, width = frame.shape[:2]
     missed = max(0, int(missed_frames))
-    # Keep the tracked path inexpensive for two simultaneous Brio streams. A
-    # larger inference frame is used only after several consecutive misses, so
-    # it can recover ankles/feet without permanently dropping pose FPS.
     use_reacquire_detail = (
         missed > 0 and missed % POSE_REACQUIRE_INTERVAL == 0
     )
@@ -687,7 +684,31 @@ def submit_camera_pose(
         "physicalSlot": int(physical_slot),
         "imageSize": [int(width), int(height)],
     }
-    for output in camera_synchronizer.submit(logical_view, observation):
+    with camera_pose_output_lock:
+        _consume_camera_pose_outputs(camera_synchronizer.submit(logical_view, observation))
+
+
+def flush_camera_pose_results():
+    """Release bounded-wait fallbacks even when either view stops detecting."""
+    if SINGLE_CAMERA_MODE:
+        return
+    with camera_pose_output_lock:
+        _consume_camera_pose_outputs(camera_synchronizer.drain())
+
+
+def finalize_camera_pose_recording():
+    """Settle completed-but-unpaired results before closing recorded storage."""
+    global is_recording
+    with camera_pose_output_lock:
+        if not SINGLE_CAMERA_MODE:
+            _consume_camera_pose_outputs(camera_synchronizer.drain(force=True))
+        is_recording = False
+
+
+def _consume_camera_pose_outputs(outputs):
+    # Serialize fusion/store as well as dequeue so camera workers cannot store
+    # successive sagittal samples in reverse order after asymmetric inference.
+    for output in outputs:
         sagittal = output["sagittal"]
         sample = sagittal.get("sample")
         if sample is None:
@@ -764,6 +785,8 @@ def store_sagittal_sample(sample, frame_at):
     with gait_store_lock:
         with live_gait_lock:
             previous = live_gait_samples[-1] if live_gait_samples else None
+            if not np.isfinite(frame_at) or (previous and frame_at <= previous["time"]):
+                return
             quality = sample.setdefault("poseQuality", {})
             temporal = assess_temporal_consistency(
                 sample,
@@ -787,6 +810,8 @@ def store_sagittal_sample(sample, frame_at):
         if not is_recording:
             return
         elapsed = frame_at - record_start_time
+        if elapsed < 0 or (recorded_timestamps and elapsed <= recorded_timestamps[-1]):
+            return
         if elapsed > record_duration:
             is_recording = False
             save_recorded_data_to_db()
@@ -1012,14 +1037,14 @@ def camera_capture_loop_0():
                 camera_health_0.update(capture_properties(cap))
             time.sleep(0.03)
             continue
+        captured_ns = int(read_completed * 1_000_000_000)
+        frame_at = acquisition_time(read_completed)
         performance_monitor.record_stage(
             "camera.0.read",
             read_completed - read_started,
             event_at=read_completed,
         )
         read_failures = 0
-        captured_ns = time.perf_counter_ns()
-        frame_at = time.time()
         if frame_at - last_quality_at >= 0.5:
             camera_health_0.update(frame_quality_metrics(frame))
             camera_health_0.update({
@@ -1040,24 +1065,32 @@ def camera_capture_loop_0():
     print("[Camera 0] capture thread stopped.")
 
 
-def camera_loop_0():
-    """Run MediaPipe independently from camera-0 capture."""
+def camera_loop_0(pose=None):
+    """Run frontal pose inference independently from camera-0 capture."""
     global latest_frame_0, latest_pose_0_at, latest_processed_frame_0_ns
-    pose = create_pose_detector()
+    if pose is None:
+        pose = create_pose_detector()
     identity_lock = PoseIdentityLock()
     last_sequence = 0
     last_drawable_landmarks = None
+    model_points = False
     last_drawable_at = 0.0
     consecutive_pose_errors = 0
     missed_pose_frames = 0
     print("[Camera 0] frontal pose thread started.")
     while running and not camera_stop_event.is_set():
+        try:
+            flush_camera_pose_results()
+        except Exception as exc:
+            record_camera_error(camera_health_0, "camera_fusion", exc)
         with frame_lock_0:
             sequence = latest_capture_sequence_0
             if latest_raw_frame_0 is None or sequence == last_sequence:
                 raw_frame = None
             else:
-                raw_frame = latest_raw_frame_0.copy()
+                # Published arrays are immutable. Own one copy for overlays,
+                # outside the capture lock, rather than copying three times.
+                raw_frame = latest_raw_frame_0
                 frame_at = latest_frame_0_at
                 captured_ns = latest_frame_0_ns
         if raw_frame is None:
@@ -1069,6 +1102,7 @@ def camera_loop_0():
         h, w, _ = frame.shape
         pose_frame = prepare_pose_frame(frame, missed_pose_frames)
         rgb = cv2.cvtColor(pose_frame, cv2.COLOR_BGR2RGB)
+        rgb.flags.writeable = False
         pose_process_started = time.perf_counter()
         try:
             results = pose.process(rgb)
@@ -1110,11 +1144,12 @@ def camera_loop_0():
         with camera_roles_lock:
             use_for_gait = camera_roles_swapped
         if results.pose_landmarks:
-            locked_landmarks = identity_lock.update(results.pose_landmarks, frame_at)
+            locked_landmarks = identity_lock.landmarks_for_result(results, frame_at)
+            model_points = getattr(results, 'use_model_coordinates', False)
             last_drawable_landmarks = draw_gait_skeleton(
                 frame,
                 locked_landmarks,
-                sagittal=use_for_gait,
+                sagittal=use_for_gait, model_points=model_points,
             )
             last_drawable_at = frame_at
             if use_for_gait:
@@ -1153,17 +1188,27 @@ def camera_loop_0():
             draw_gait_skeleton_mapping(
                 frame,
                 last_drawable_landmarks,
-                sagittal=use_for_gait,
+                sagittal=use_for_gait, model_points=model_points,
             )
             
         with frame_lock_0:
-            latest_frame_0 = frame.copy()
+            latest_frame_0 = frame
             latest_processed_frame_0_ns = captured_ns
             if locked_landmarks is not None:
                 latest_pose_0_at = frame_at
                 pose_times_0.append(time.time())
                 if pose_quality and pose_quality.get("frameReliable"):
                     pose_reliable_times_0.append(time.time())
+        pipeline_completed = time.perf_counter()
+        performance_monitor.record_stage(
+            "camera.0.pose_postprocess", pipeline_completed - pose_process_completed,
+            event_at=pipeline_completed,
+        )
+        performance_monitor.record_stage(
+            "camera.0.pose_pipeline", pipeline_completed - inference_started,
+            event_at=pipeline_completed,
+            latency_seconds=pipeline_completed - captured_ns / 1_000_000_000.0,
+        )
         remaining = max(
             CAMERA_FRAME_DELAY_SECONDS,
             1.0 / POSE_TARGET_FPS - (time.perf_counter() - inference_started),
@@ -1209,14 +1254,14 @@ def camera_capture_loop_1():
                 camera_health_1.update(capture_properties(cap))
             time.sleep(0.05)
             continue
+        captured_ns = int(read_completed * 1_000_000_000)
+        frame_at = acquisition_time(read_completed)
         performance_monitor.record_stage(
             "camera.1.read",
             read_completed - read_started,
             event_at=read_completed,
         )
         read_failures = 0
-        captured_ns = time.perf_counter_ns()
-        frame_at = time.time()
         if frame_at - last_quality_at >= 0.5:
             camera_health_1.update(frame_quality_metrics(frame))
             camera_health_1.update({
@@ -1237,25 +1282,31 @@ def camera_capture_loop_1():
     print("[Camera 1] capture thread stopped.")
 
 
-def camera_loop_1():
-    """Run sagittal MediaPipe independently from camera-1 capture."""
+def camera_loop_1(pose=None):
+    """Run sagittal pose inference independently from camera-1 capture."""
     global latest_frame_1, latest_pose_1_at, latest_processed_frame_1_ns
     global is_recording, record_start_time
-    pose = create_pose_detector()
+    if pose is None:
+        pose = create_pose_detector()
     identity_lock = PoseIdentityLock()
     last_sequence = 0
     last_drawable_landmarks = None
+    model_points = False
     last_drawable_at = 0.0
     consecutive_pose_errors = 0
     missed_pose_frames = 0
     print("[Camera 1] sagittal pose thread started.")
     while running and not camera_stop_event.is_set():
+        try:
+            flush_camera_pose_results()
+        except Exception as exc:
+            record_camera_error(camera_health_1, "camera_fusion", exc)
         with frame_lock_1:
             sequence = latest_capture_sequence_1
             if latest_raw_frame_1 is None or sequence == last_sequence:
                 raw_frame = None
             else:
-                raw_frame = latest_raw_frame_1.copy()
+                raw_frame = latest_raw_frame_1
                 frame_at = latest_frame_1_at
                 captured_ns = latest_frame_1_ns
         if raw_frame is None:
@@ -1267,6 +1318,7 @@ def camera_loop_1():
         h, w, _ = frame.shape
         pose_frame = prepare_pose_frame(frame, missed_pose_frames)
         rgb = cv2.cvtColor(pose_frame, cv2.COLOR_BGR2RGB)
+        rgb.flags.writeable = False
         pose_process_started = time.perf_counter()
         try:
             results = pose.process(rgb)
@@ -1309,11 +1361,12 @@ def camera_loop_1():
             use_for_gait = not camera_roles_swapped
 
         if results.pose_landmarks:
-            locked_landmarks = identity_lock.update(results.pose_landmarks, frame_at)
+            locked_landmarks = identity_lock.landmarks_for_result(results, frame_at)
+            model_points = getattr(results, 'use_model_coordinates', False)
             last_drawable_landmarks = draw_gait_skeleton(
                 frame,
                 locked_landmarks,
-                sagittal=use_for_gait,
+                sagittal=use_for_gait, model_points=model_points,
             )
             last_drawable_at = frame_at
             if use_for_gait:
@@ -1355,21 +1408,31 @@ def camera_loop_1():
             draw_gait_skeleton_mapping(
                 frame,
                 last_drawable_landmarks,
-                sagittal=use_for_gait,
+                sagittal=use_for_gait, model_points=model_points,
             )
                 
         if is_recording:
-            elapsed = time.time() - record_start_time
+            elapsed = acquisition_time() - record_start_time
             draw_overlay_text(frame, f"REC: {elapsed:.1f}s", (20, 40), scale=0.8, color=(0, 0, 255))
             cv2.circle(frame, (w - 30, 30), 10, (0, 0, 255), -1)
             
         with frame_lock_1:
-            latest_frame_1 = frame.copy()
+            latest_frame_1 = frame
             latest_processed_frame_1_ns = captured_ns
             if locked_landmarks is not None:
                 pose_times_1.append(time.time())
                 if pose_quality and pose_quality.get("frameReliable"):
                     pose_reliable_times_1.append(time.time())
+        pipeline_completed = time.perf_counter()
+        performance_monitor.record_stage(
+            "camera.1.pose_postprocess", pipeline_completed - pose_process_completed,
+            event_at=pipeline_completed,
+        )
+        performance_monitor.record_stage(
+            "camera.1.pose_pipeline", pipeline_completed - inference_started,
+            event_at=pipeline_completed,
+            latency_seconds=pipeline_completed - captured_ns / 1_000_000_000.0,
+        )
         remaining = max(
             CAMERA_FRAME_DELAY_SECONDS,
             1.0 / POSE_TARGET_FPS - (time.perf_counter() - inference_started),
@@ -1400,6 +1463,10 @@ def start_camera_workers():
             raise RuntimeError("Camera roles have not been configured.")
         if not SINGLE_CAMERA_MODE and CAMERA_SAGITTAL_INDEX is None:
             raise RuntimeError("A sagittal camera must be selected in two-camera mode.")
+        # Load before opening devices so configure can report setup errors.
+        sagittal_pose = create_pose_detector()
+        if not SINGLE_CAMERA_MODE:
+            frontal_pose = sagittal_pose if isinstance(sagittal_pose, RtmPose) else create_pose_detector()
         camera_stop_event.clear()
         if not SINGLE_CAMERA_MODE:
             capture_thread_0 = threading.Thread(
@@ -1409,6 +1476,7 @@ def start_camera_workers():
             )
             thread_0 = threading.Thread(
                 target=camera_loop_0,
+                args=(frontal_pose,),
                 name="camera-frontal",
                 daemon=True,
             )
@@ -1424,6 +1492,7 @@ def start_camera_workers():
         )
         thread_1 = threading.Thread(
             target=camera_loop_1,
+            args=(sagittal_pose,),
             name="camera-sagittal",
             daemon=True,
         )
@@ -1520,14 +1589,15 @@ def gen_frames(camera_index, *, raw=False):
         frame_ns = 0
         with camera_roles_lock:
             swapped = camera_roles_swapped
-        physical_index = camera_index
+        # In single-camera mode both logical URLs refer to physical slot 1.
+        physical_index = 1 if SINGLE_CAMERA_MODE else camera_index
         if not SINGLE_CAMERA_MODE and swapped:
             physical_index = 1 - camera_index
         if physical_index == 0 and not SINGLE_CAMERA_MODE:
             with frame_lock_0:
                 source = latest_raw_frame_0 if raw else latest_frame_0
                 if source is not None:
-                    frame_to_send = source.copy()
+                    frame_to_send = source
                     frame_ns = (
                         latest_frame_0_ns if raw else latest_processed_frame_0_ns
                     )
@@ -1535,7 +1605,7 @@ def gen_frames(camera_index, *, raw=False):
             with frame_lock_1:
                 source = latest_raw_frame_1 if raw else latest_frame_1
                 if source is not None:
-                    frame_to_send = source.copy()
+                    frame_to_send = source
                     frame_ns = (
                         latest_frame_1_ns if raw else latest_processed_frame_1_ns
                     )
@@ -1543,12 +1613,13 @@ def gen_frames(camera_index, *, raw=False):
         if frame_to_send is None or frame_ns <= last_frame_ns:
             time.sleep(0.005)
             continue
-        jpeg_started = time.perf_counter()
-        ret, jpeg = cv2.imencode(
-            '.jpg',
-            (
-                cv2.resize(
-                    frame_to_send,
+
+        def encode_frame():
+            jpeg_started = time.perf_counter()
+            preview = frame_to_send
+            if preview.shape[1] > STREAM_MAX_WIDTH:
+                preview = cv2.resize(
+                    preview,
                     (
                         STREAM_MAX_WIDTH,
                         max(
@@ -1562,22 +1633,28 @@ def gen_frames(camera_index, *, raw=False):
                     ),
                     interpolation=cv2.INTER_AREA,
                 )
-                if frame_to_send.shape[1] > STREAM_MAX_WIDTH
-                else frame_to_send
-            ),
-            [cv2.IMWRITE_JPEG_QUALITY, STREAM_JPEG_QUALITY],
+            ret, jpeg = cv2.imencode(
+                '.jpg', preview,
+                [cv2.IMWRITE_JPEG_QUALITY, STREAM_JPEG_QUALITY],
+            )
+            jpeg_completed = time.perf_counter()
+            if not ret:
+                return None
+            performance_monitor.record_stage(
+                f"preview.camera{physical_index}.{'raw' if raw else 'processed'}",
+                jpeg_completed - jpeg_started,
+                event_at=jpeg_completed,
+                latency_seconds=(jpeg_completed - frame_ns / 1_000_000_000.0),
+            )
+            return jpeg.tobytes()
+
+        encoded = preview_jpeg_cache.get_or_encode(
+            (physical_index, raw), frame_ns, encode_frame,
         )
-        jpeg_completed = time.perf_counter()
-        if not ret:
+        if encoded is None:
             time.sleep(0.01)
             continue
-        performance_monitor.record_stage(
-            f"preview.camera{camera_index}.{'raw' if raw else 'processed'}",
-            jpeg_completed - jpeg_started,
-            event_at=jpeg_completed,
-            latency_seconds=(jpeg_completed - frame_ns / 1_000_000_000.0),
-        )
-        last_frame_ns = frame_ns
+        last_frame_ns, jpeg_bytes = encoded
         # Advance from the previous deadline so JPEG encoding time is part of
         # the frame budget. Scheduling a fresh full interval after encoding
         # halved a configured 20 FPS stream to roughly 10 FPS at 720p.
@@ -1586,7 +1663,7 @@ def gen_frames(camera_index, *, raw=False):
             next_frame_at = time.monotonic()
 
         yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + jpeg.tobytes() + b'\r\n')
+               b'Content-Type: image/jpeg\r\n\r\n' + jpeg_bytes + b'\r\n')
 
 @app.get("/video_feed_0")
 def video_feed_0(raw: bool = False):
@@ -1981,7 +2058,7 @@ def start_recording(
     healthy_leg = healthy
     prosthetic_leg = prosthetic
     record_duration = duration
-    record_start_time = time.time()
+    record_start_time = acquisition_time()
     is_recording = True
     
     return {"status": "started", "session_id": session_id, "scan_type": scan_type}
@@ -1990,7 +2067,7 @@ def start_recording(
 def stop_recording_endpoint():
     global is_recording
     if is_recording:
-        is_recording = False
+        finalize_camera_pose_recording()
         save_recorded_data_to_db()
         return {"status": "stopped"}
     return {"status": "not_recording"}
@@ -1998,7 +2075,7 @@ def stop_recording_endpoint():
 @app.get("/status")
 def get_status():
     global is_recording, record_start_time, record_duration
-    elapsed = time.time() - record_start_time if is_recording else 0.0
+    elapsed = acquisition_time() - record_start_time if is_recording else 0.0
     return {
         "is_recording": is_recording,
         "elapsed": min(elapsed, record_duration),

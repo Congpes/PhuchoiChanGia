@@ -6,7 +6,6 @@ import 'package:flutter/material.dart' hide Text;
 
 import '../l10n/app_language.dart';
 import '../l10n/localized_text.dart';
-import 'smoothed_line_chart.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
@@ -1128,7 +1127,7 @@ class _MeanSdChart extends StatelessWidget {
           label: '$yLabel theo phần trăm pha chuyển động của từng bước',
           child: ColoredBox(
             color: Colors.white,
-            child: SmoothedLineChart(
+            child: LineChart(
               LineChartData(
                 minX: 0,
                 maxX: 100,

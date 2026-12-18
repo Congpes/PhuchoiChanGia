@@ -219,7 +219,59 @@ class AppTranslations {
     ),
 
     // Primary workflow.
-    '1. Hồ sơ bệnh nhân': (vi: '1. Hồ sơ người bệnh', en: '1. Patient records'),
+    '1. Hồ sơ bệnh nhân': (vi: '1. Quản lý người bệnh', en: '1. Patient management'),
+    'Quản lý người bệnh': (vi: 'Quản lý người bệnh', en: 'Patient management'),
+    'Tìm tên hoặc mã hồ sơ': (
+      vi: 'Tìm tên hoặc mã hồ sơ',
+      en: 'Search name or record ID'
+    ),
+    'Về danh sách': (vi: 'Về danh sách', en: 'Back to list'),
+    'Tải lại hồ sơ': (vi: 'Tải lại hồ sơ', en: 'Refresh records'),
+    'Không tải được hồ sơ. Hãy thử tải lại.': (
+      vi: 'Không tải được hồ sơ. Hãy thử tải lại.',
+      en: 'Could not load the patient records. Try refreshing.'
+    ),
+    'Xóa tìm kiếm': (vi: 'Xóa tìm kiếm', en: 'Clear search'),
+    'Tạo phiên đánh giá': (vi: 'Tạo phiên đánh giá', en: 'New assessment'),
+    'Không tạo được phiên đánh giá.': (
+      vi: 'Không tạo được phiên đánh giá.',
+      en: 'Could not create the assessment.'
+    ),
+    'Tình trạng và tiền sử': (vi: 'Tình trạng và tiền sử', en: 'Condition and history'),
+    'Họ tên tối đa 120 ký tự': (
+      vi: 'Họ tên tối đa 120 ký tự',
+      en: 'Name must be at most 120 characters'
+    ),
+    'Chiều cao từ 80 đến 230 cm': (
+      vi: 'Chiều cao từ 80 đến 230 cm',
+      en: 'Height must be between 80 and 230 cm'
+    ),
+    'Cân nặng từ 15 đến 350 kg': (
+      vi: 'Cân nặng từ 15 đến 350 kg',
+      en: 'Weight must be between 15 and 350 kg'
+    ),
+    'Mục tiêu phục hồi': (vi: 'Mục tiêu phục hồi', en: 'Rehabilitation goals'),
+    'Phiên đánh giá gần nhất': (vi: 'Phiên đánh giá gần nhất', en: 'Latest assessment'),
+    'Chưa có phiên đánh giá.': (
+      vi: 'Chưa có phiên đánh giá.',
+      en: 'No assessment sessions yet.'
+    ),
+    'Lịch sử các phiên': (vi: 'Lịch sử các phiên', en: 'Session history'),
+    'Mở phiên': (vi: 'Mở phiên', en: 'Open session'),
+    'Phiên tham chiếu': (vi: 'Phiên tham chiếu', en: 'Reference session'),
+    'Phiên thực hành': (vi: 'Phiên thực hành', en: 'Practice session'),
+    'Phiên đánh giá': (vi: 'Phiên đánh giá', en: 'Assessment'),
+    'Chưa có bản phân tích': (vi: 'Chưa có bản phân tích', en: 'No analysis yet'),
+    '{count} bản phân tích': (vi: '{count} bản phân tích', en: '{count} analysis records'),
+    'Chỉnh sửa hồ sơ': (vi: 'Chỉnh sửa hồ sơ', en: 'Edit record'),
+    'Lưu thay đổi': (vi: 'Lưu thay đổi', en: 'Save changes'),
+    'Đã cập nhật hồ sơ.': (vi: 'Đã cập nhật hồ sơ.', en: 'Patient record updated.'),
+    'Không lưu được hồ sơ. Hãy thử lại.': (
+      vi: 'Không lưu được hồ sơ. Hãy thử lại.',
+      en: 'Could not save the record. Try again.'
+    ),
+    'Dài chân trái (cm)': (vi: 'Chiều dài chân trái (cm)', en: 'Left leg length (cm)'),
+    'Dài chân phải (cm)': (vi: 'Chiều dài chân phải (cm)', en: 'Right leg length (cm)'),
     '2. Chuẩn bị phiên khám': (
       vi: '2. Chuẩn bị phiên đánh giá',
       en: '2. Assessment setup'
@@ -566,6 +618,7 @@ class AppTranslations {
       vi: 'Lực vùng trước bàn chân',
       en: 'Forefoot force'
     ),
+    'FSI theo vùng': (vi: 'FSI theo vùng', en: 'Regional FSI'),
     'Lực FSR': (vi: 'Lực FSR', en: 'FSR force'),
     'Đang tải dữ liệu lực…': (
       vi: 'Đang tải dữ liệu lực…',
@@ -1030,7 +1083,6 @@ class AppTranslations {
       vi: 'Đã xóa bộ video và dữ liệu liên quan.',
       en: 'The video set and associated data were deleted.'
     ),
-    'Đóng': (vi: 'Đóng', en: 'Close'),
     'BACKEND CHƯA KHỞI ĐỘNG': (
       vi: 'MÁY CHỦ CHƯA KHỞI ĐỘNG',
       en: 'BACKEND NOT STARTED'
@@ -1068,6 +1120,49 @@ class AppTranslations {
     ),
     'TIỀN SỬ': (vi: 'TIỀN SỬ', en: 'HISTORY'),
     'TRIỆU CHỨNG': (vi: 'TRIỆU CHỨNG', en: 'SYMPTOMS'),
+    'Chuẩn bị phiên ghi đo': (
+      vi: 'Chuẩn bị phiên ghi đo',
+      en: 'Prepare acquisition session'
+    ),
+    'Trạng thái sẵn sàng': (vi: 'Trạng thái sẵn sàng', en: 'Readiness status'),
+    'Camera ngang': (vi: 'Camera mặt phẳng dọc', en: 'Sagittal camera'),
+    'Camera chính diện (Frontal)': (
+      vi: 'Camera chính diện (Frontal)',
+      en: 'Frontal camera (Frontal)'
+    ),
+    'Camera ngang (Sagittal)': (
+      vi: 'Camera mặt phẳng dọc (Sagittal)',
+      en: 'Sagittal camera (Sagittal)'
+    ),
+    'Thông tin người bệnh & Ghi chú lâm sàng': (
+      vi: 'Thông tin người bệnh & Ghi chú lâm sàng',
+      en: 'Patient details & clinical notes'
+    ),
+    'Đủ điều kiện ghi ổn định': (
+      vi: 'Đủ điều kiện ghi ổn định',
+      en: 'Ready for stable acquisition'
+    ),
+    'Có thể ghi · Pose sàng lọc sau': (
+      vi: 'Có thể ghi · Tư thế sàng lọc sau',
+      en: 'Ready to record · pose filtered during analysis'
+    ),
+    'Chưa đủ điều kiện ghi': (
+      vi: 'Chưa đủ điều kiện ghi',
+      en: 'Not ready to record'
+    ),
+    'Đã ghép đồng thời': (vi: 'Đã ghép đồng thời', en: 'Synchronized'),
+    'Chưa ghép khung': (vi: 'Chưa ghép khung', en: 'Frames not synchronized'),
+    'Cảm biến lực FSR': (vi: 'Cảm biến lực FSR', en: 'FSR force sensors'),
+    '2/2 chân sẵn sàng': (vi: '2/2 chân sẵn sàng', en: '2/2 feet ready'),
+    'Chuyển sang ghi đo': (
+      vi: 'Chuyển sang ghi đo',
+      en: 'Proceed to acquisition'
+    ),
+    'Mở rộng': (vi: 'Mở rộng', en: 'Expand'),
+    'Quay lại Hồ sơ người bệnh': (
+      vi: 'Quay lại Hồ sơ người bệnh',
+      en: 'Back to patient records'
+    ),
     'Cần nhập số đo': (vi: 'Cần nhập số đo', en: 'Measurements required'),
     'Hãy chọn hồ sơ người làm mẫu trước khi thu video tham chiếu.': (
       vi: 'Hãy chọn hồ sơ người làm mẫu trước khi thu video tham chiếu.',
@@ -1576,6 +1671,81 @@ class AppTranslations {
       vi: 'Mô tả trực quan so sánh trước và sau khi căn chỉnh kỹ thuật.',
       en: 'Visual comparison of pre- and post-alignment results.'
     ),
+    'Lịch sử': (vi: 'Lịch sử', en: 'History'),
+    'Phiên đo': (vi: 'Phiên đo', en: 'Session'),
+    'Người bệnh': (vi: 'Người bệnh', en: 'Patient'),
+    'Độ cao nhấc chân trái · đỉnh trung bình ước tính': (vi: 'Độ cao nhấc chân trái · đỉnh trung bình ước tính', en: 'Left foot clearance · estimated mean peak'),
+    'Độ cao nhấc chân phải · đỉnh trung bình ước tính': (vi: 'Độ cao nhấc chân phải · đỉnh trung bình ước tính', en: 'Right foot clearance · estimated mean peak'),
+    'Phiên A': (vi: 'Phiên A', en: 'Session A'),
+    'Phiên B': (vi: 'Phiên B', en: 'Session B'),
+    'Nhịp bước × chiều dài sải ước tính / 120. Chiều dài sải được ước tính từ chiều cao và nhịp chuyển động.': (vi: 'Nhịp bước × chiều dài sải ước tính / 120. Chiều dài sải được ước tính từ chiều cao và nhịp chuyển động.', en: 'Cadence × estimated stride length / 120. Stride length is estimated from height and movement rate.'),
+    'Tốc độ đi bộ ước tính': (vi: 'Tốc độ đi bộ ước tính', en: 'Estimated walking speed'),
+    'Mở Phân tích cho phiên A': (vi: 'Mở Phân tích cho phiên A', en: 'Open analysis for session A'),
+    'Không tải được độ cao nhấc chân': (vi: 'Không tải được độ cao nhấc chân', en: 'Could not load foot clearance'),
+    'Thử tải lại': (vi: 'Thử tải lại', en: 'Retry loading'),
+    'Lần đo A': (vi: 'Lần đo A', en: 'Measurement A'),
+    'Lần đo B': (vi: 'Lần đo B', en: 'Measurement B'),
+    'Chọn lần đo': (vi: 'Chọn lần đo', en: 'Select a measurement'),
+    'Chưa có ngày ghi': (vi: 'Chưa có ngày ghi', en: 'Date unavailable'),
+    'lần đo': (vi: 'lần đo', en: 'measurements'),
+    'Ghi chú kỹ thuật viên': (
+      vi: 'Ghi chú kỹ thuật viên',
+      en: 'Clinician notes'
+    ),
+    'Chưa có ghi chú được lưu.': (
+      vi: 'Chưa có ghi chú được lưu.',
+      en: 'No notes have been recorded.'
+    ),
+    'Bản xem trước': (vi: 'Bản xem trước', en: 'Report preview'),
+    'Gối chân giả': (vi: 'Gối bên chân giả', en: 'Prosthetic-side knee'),
+    'Đóng': (vi: 'Đóng', en: 'Close'),
+    'Chưa chọn người bệnh.': (
+      vi: 'Chưa chọn người bệnh.',
+      en: 'No patient is selected.'
+    ),
+    'Người bệnh này chưa có phiên đo.': (
+      vi: 'Người bệnh này chưa có phiên đo.',
+      en: 'This patient has no measurement sessions.'
+    ),
+    'Đến Hồ sơ': (vi: 'Đến Hồ sơ', en: 'Go to Profiles'),
+    'Xem báo cáo': (vi: 'Xem báo cáo', en: 'View report'),
+    'Xuất PDF chưa khả dụng': (
+      vi: 'Xuất PDF chưa khả dụng',
+      en: 'PDF export is unavailable'
+    ),
+    'Chưa có đường dữ liệu hợp lệ để hiển thị.': (
+      vi: 'Chưa có đường dữ liệu hợp lệ để hiển thị.',
+      en: 'No valid curve data is available to display.'
+    ),
+    'A: Chưa có dữ liệu': (vi: 'A: Chưa có dữ liệu', en: 'A: No data'),
+    'B: Chưa có dữ liệu': (vi: 'B: Chưa có dữ liệu', en: 'B: No data'),
+    'Phiên này chưa có lần đo.': (
+      vi: 'Phiên này chưa có lần đo.',
+      en: 'This session has no measurements.'
+    ),
+    'Chọn hai lần đo để xem so sánh. Hiện có một lần đo.': (
+      vi: 'Chọn hai lần đo để xem so sánh. Hiện có một lần đo.',
+      en: 'Select two measurements to compare. One measurement is available.'
+    ),
+    'ROM': (vi: 'Biên độ vận động (ROM)', en: 'Range of motion (ROM)'),
+    'Góc gập gối lớn nhất': (
+      vi: 'Góc gập gối lớn nhất',
+      en: 'Peak knee flexion'
+    ),
+    'Góc duỗi gối lớn nhất': (
+      vi: 'Góc duỗi gối lớn nhất',
+      en: 'Peak knee extension'
+    ),
+    'Độ dao động xương chậu': (
+      vi: 'Độ dao động xương chậu',
+      en: 'Pelvic sway range'
+    ),
+    'Chiều dài sải chân': (vi: 'Chiều dài sải chân', en: 'Stride length'),
+    'Mở Phân tích cho phiên này': (
+      vi: 'Mở Phân tích cho phiên này',
+      en: 'Open Analysis for this session'
+    ),
+    'Chọn phiên đo': (vi: 'Chọn phiên đo', en: 'Select a session'),
     'Phiên khám này hiện chỉ có 1 lần quét đánh giá. Hãy thực hiện lưu thông số căn chỉnh cơ khí ở Tab Phân Tích, sau đó chọn "Quét Lại (Rescan)" để ghi nhận lần quét số 2.':
         (
       vi: 'Phiên đánh giá này hiện chỉ có một lần ghi dữ liệu. Hãy lưu thông số căn chỉnh cơ khí tại mục Phân tích, sau đó chọn "Ghi lại" để thực hiện lần ghi thứ hai.',
@@ -1981,6 +2151,107 @@ class AppTranslations {
     'Biểu đồ': (vi: 'Biểu đồ', en: 'Charts'),
     'BỎ CHỌN': (vi: 'BỎ CHỌN', en: 'DESELECT'),
     'Thông tin phiên': (vi: 'Thông tin phiên', en: 'Session information'),
+    'Thông tin': (vi: 'Thông tin', en: 'Information'),
+    'Nguồn dữ liệu': (vi: 'Nguồn dữ liệu', en: 'Data sources'),
+    'Chất lượng và đồng bộ': (
+      vi: 'Chất lượng và đồng bộ',
+      en: 'Quality and synchronization'
+    ),
+    'Mẫu': (vi: 'Mẫu', en: 'Sample'),
+    'Camera': (vi: 'Camera', en: 'Camera'),
+    'Phân tích': (vi: 'Phân tích', en: 'Analysis'),
+    'FSR': (vi: 'FSR', en: 'FSR'),
+    'Phiên': (vi: 'Phiên', en: 'Session'),
+    'Theo pha': (vi: 'Theo pha', en: 'By phase'),
+    'Theo thời gian': (vi: 'Theo thời gian', en: 'By time'),
+    'Chưa đồng bộ với video · đang hiển thị toàn bộ thời gian nguồn; chưa thể chọn 5 chu kỳ theo con trỏ.':
+        (
+      vi: 'Chưa đồng bộ với video · đang hiển thị toàn bộ thời gian nguồn; chưa thể chọn 5 chu kỳ theo con trỏ.',
+      en: 'Not synchronized with video · showing the full source timeline; five cycles cannot follow the video cursor.'
+    ),
+    'Chưa đồng bộ với video · đang hiển thị toàn bộ thời gian nguồn.': (
+      vi: 'Chưa đồng bộ với video · đang hiển thị toàn bộ thời gian nguồn.',
+      en: 'Not synchronized with video · showing the full source timeline.'
+    ),
+    'Chưa đồng bộ video · đang hiển thị tối đa 5 chu kỳ theo timestamp FSR.': (
+      vi: 'Chưa đồng bộ video · đang hiển thị tối đa 5 chu kỳ theo timestamp FSR.',
+      en: 'Video is not synchronized · showing up to five cycles by FSR timestamps.'
+    ),
+    'Dữ liệu minh họa · tối đa 5 khoảng chu kỳ tổng hợp theo timestamp mẫu.': (
+      vi: 'Dữ liệu minh họa · tối đa 5 khoảng chu kỳ tổng hợp theo timestamp mẫu.',
+      en: 'Illustrative data · up to five synthetic cycle windows by sample timestamps.'
+    ),
+    'Thời gian nguồn · N': (vi: 'Thời gian nguồn · N', en: 'Source time · N'),
+    'Chưa đồng bộ video · đang hiển thị toàn bộ timestamp nguồn; chưa đủ mốc chu kỳ.':
+        (
+      vi: 'Chưa đồng bộ video · đang hiển thị toàn bộ timestamp nguồn; chưa đủ mốc chu kỳ.',
+      en: 'Video is not synchronized · showing the full source timeline because cycle markers are incomplete.'
+    ),
+    'Chưa đủ mốc tiếp đất cho cả hai chân · hiển thị toàn bộ timestamp nguồn.':
+        (
+      vi: 'Chưa đủ mốc tiếp đất cho cả hai chân · hiển thị toàn bộ timestamp nguồn.',
+      en: 'Landing markers are missing for one or both feet · showing the full source timeline.'
+    ),
+    'Thiếu mốc tiếp đất ở một chân · chân có mốc chọn tối đa 5; chân thiếu giữ toàn bộ timestamp nguồn.':
+        (
+      vi: 'Thiếu mốc tiếp đất ở một chân · chân có mốc chọn tối đa 5; chân thiếu giữ toàn bộ timestamp nguồn.',
+      en: 'Landing markers are missing for one foot · the foot with markers shows up to five cycles; the other keeps its full source timeline.'
+    ),
+    'Tối đa 5 chu kỳ theo từng chân · đường ghi giữ đến cuối chu kỳ đã đo.': (
+      vi: 'Tối đa 5 chu kỳ theo từng chân · đường ghi giữ đến cuối chu kỳ đã đo.',
+      en: 'Up to five cycles per foot · recorded traces continue through each measured cycle end.'
+    ),
+    'Chu kỳ FSR': (vi: 'Chu kỳ FSR', en: 'FSR cycles'),
+    'FSR: không tải được mẫu phát lại.': (
+      vi: 'FSR: không tải được mẫu phát lại.',
+      en: 'FSR: replay samples could not be loaded.'
+    ),
+    'FSR: không có mẫu timestamp để phát lại.': (
+      vi: 'FSR: không có mẫu timestamp để phát lại.',
+      en: 'FSR: no timestamped samples are available for replay.'
+    ),
+    'FSR minh họa: chu kỳ tổng hợp từ nhịp mẫu; không đồng bộ video.': (
+      vi: 'FSR minh họa: chu kỳ tổng hợp từ nhịp mẫu; không đồng bộ video.',
+      en: 'Illustrative FSR: cycles are synthesized from sample cadence; video is not synchronized.'
+    ),
+    'FSR minh họa: thiếu nhịp mẫu để xác định chu kỳ.': (
+      vi: 'FSR minh họa: thiếu nhịp mẫu để xác định chu kỳ.',
+      en: 'Illustrative FSR: sample cadence is insufficient to identify cycles.'
+    ),
+    'FSR: thiếu mốc tiếp đất ở một chân; chân đó giữ toàn bộ timestamp nguồn.':
+        (
+      vi: 'FSR: thiếu mốc tiếp đất ở một chân; chân đó giữ toàn bộ timestamp nguồn.',
+      en: 'FSR: landing markers are missing for one foot; that foot keeps its full source timeline.'
+    ),
+    'FSR: chưa có mốc tiếp đất; giữ toàn bộ timestamp nguồn.': (
+      vi: 'FSR: chưa có mốc tiếp đất; giữ toàn bộ timestamp nguồn.',
+      en: 'FSR: no landing markers are available; the full source timeline is shown.'
+    ),
+    'FSR: tối đa 5 chu kỳ mỗi chân; mỗi đường giữ tới mốc kết thúc đã đo.': (
+      vi: 'FSR: tối đa 5 chu kỳ mỗi chân; mỗi đường giữ tới mốc kết thúc đã đo.',
+      en: 'FSR: up to five cycles per foot; each trace continues to its measured end.'
+    ),
+    'FSR: tối đa 5 chu kỳ mỗi chân theo timestamp nguồn; video chưa đồng bộ.': (
+      vi: 'FSR: tối đa 5 chu kỳ mỗi chân theo timestamp nguồn; video chưa đồng bộ.',
+      en: 'FSR: up to five cycles per foot by source timestamps; video is not synchronized.'
+    ),
+    'Nguồn mẫu: hồ sơ minh họa, không phải dữ liệu đo đồng bộ.': (
+      vi: 'Nguồn mẫu: hồ sơ minh họa, không phải dữ liệu đo đồng bộ.',
+      en: 'Sample source: an illustrative profile, not synchronized captured data.'
+    ),
+    'Camera mẫu được đánh dấu chưa đồng bộ với FSR.': (
+      vi: 'Camera mẫu được đánh dấu chưa đồng bộ với FSR.',
+      en: 'The sample camera is marked as not synchronized with FSR.'
+    ),
+    'Chưa có ánh xạ camera–FSR được xác nhận cho bản ghi này.': (
+      vi: 'Chưa có ánh xạ camera–FSR được xác nhận cho bản ghi này.',
+      en: 'No confirmed camera–FSR mapping is available for this recording.'
+    ),
+    'Biểu đồ thời gian giữ timestamp gốc; con trỏ video không được xem là mốc FSR.':
+        (
+      vi: 'Biểu đồ thời gian giữ timestamp gốc; con trỏ video không được xem là mốc FSR.',
+      en: 'Time charts retain source timestamps; the video cursor is not treated as an FSR marker.'
+    ),
     'Thời lượng:': (vi: 'Thời lượng:', en: 'Duration:'),
     'Server phản hồi mã lỗi:': (
       vi: 'Máy chủ phản hồi mã lỗi:',
@@ -2118,6 +2389,7 @@ class AppTranslations {
     ),
     'FSR chưa kết nối': (vi: 'FSR chưa kết nối', en: 'FSR disconnected'),
     'Chưa thấy FSR': (vi: 'Chưa thấy FSR', en: 'FSR not detected'),
+    'Đã tìm thấy': (vi: 'Đã tìm thấy', en: 'Found'),
     'đang kết nối': (vi: 'đang kết nối', en: 'connecting'),
     'đang chờ': (vi: 'đang chờ', en: 'awaiting'),
     'Sẵn sàng ghi': (vi: 'Sẵn sàng ghi', en: 'Ready to record'),

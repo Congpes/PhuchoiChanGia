@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+import '../widgets/device_status.dart';
 import 'package:flutter/material.dart' hide Text;
 import 'package:provider/provider.dart';
 
@@ -6,7 +8,6 @@ import '../l10n/localized_text.dart';
 import '../providers/session_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_alert.dart';
-import '../widgets/smoothed_line_chart.dart';
 import '../widgets/tab_patients.dart';
 import '../widgets/tab_prepare_session.dart';
 import '../widgets/tab_scan.dart';
@@ -27,7 +28,7 @@ class _AnalysisDashboardState extends State<AnalysisDashboard>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 8, vsync: this);
+    _tabController = TabController(length: 6, vsync: this);
   }
 
   @override
@@ -128,7 +129,14 @@ class _AnalysisDashboardState extends State<AnalysisDashboard>
 
   void _handleMenuSelection(
       BuildContext context, SessionProvider provider, int value) {
-    if (value >= 0 && value <= 7) {
+    if (provider.activeSession?.isRecording == true &&
+        value != 2 &&
+        value != 9 &&
+        value != 10) {
+      _showBlockedMessage(context, 'Hãy dừng ghi trước khi chuyển màn hình.');
+      return;
+    }
+    if (value >= 0 && value <= 5) {
       final targetIndex = value;
       String? blockedMessage;
 
@@ -236,7 +244,7 @@ class _AnalysisDashboardState extends State<AnalysisDashboard>
       color: AppColors.panel,
       surfaceTintColor: Colors.transparent,
       offset: const Offset(0, 48),
-      constraints: const BoxConstraints(minWidth: 400, maxWidth: 460),
+      constraints: const BoxConstraints(minWidth: 230, maxWidth: 380),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
@@ -270,62 +278,6 @@ class _AnalysisDashboardState extends State<AnalysisDashboard>
         _handleMenuSelection(context, provider, value);
       },
       itemBuilder: (context) => [
-        const PopupMenuItem(
-          value: 0,
-          child: Row(
-            children: [
-              Icon(Icons.people_outline,
-                  size: 18, color: AppColors.textSecondary),
-              SizedBox(width: 10),
-              Text('1. Hồ sơ bệnh nhân', style: TextStyle(fontSize: 13)),
-            ],
-          ),
-        ),
-        const PopupMenuItem(
-          value: 1,
-          child: Row(
-            children: [
-              Icon(Icons.note_alt_outlined,
-                  size: 18, color: AppColors.textSecondary),
-              SizedBox(width: 10),
-              Text('2. Chuẩn bị phiên khám', style: TextStyle(fontSize: 13)),
-            ],
-          ),
-        ),
-        const PopupMenuItem(
-          value: 2,
-          child: Row(
-            children: [
-              Icon(Icons.videocam_outlined,
-                  size: 18, color: AppColors.textSecondary),
-              SizedBox(width: 10),
-              Text('3. Quét & Ghi hình', style: TextStyle(fontSize: 13)),
-            ],
-          ),
-        ),
-        const PopupMenuItem(
-          value: 3,
-          child: Row(
-            children: [
-              Icon(Icons.analytics_outlined,
-                  size: 18, color: AppColors.textSecondary),
-              SizedBox(width: 10),
-              Text('4. Phân tích dáng đi', style: TextStyle(fontSize: 13)),
-            ],
-          ),
-        ),
-        const PopupMenuItem(
-          value: 4,
-          child: Row(
-            children: [
-              Icon(Icons.history_outlined,
-                  size: 18, color: AppColors.textSecondary),
-              SizedBox(width: 10),
-              Text('5. Lịch sử & So sánh', style: TextStyle(fontSize: 13)),
-            ],
-          ),
-        ),
-        const PopupMenuDivider(),
         const PopupMenuItem(
           value: 8,
           child: Row(
@@ -378,61 +330,181 @@ class _AnalysisDashboardState extends State<AnalysisDashboard>
       });
     }
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Row(
-          children: [
-            const Icon(Icons.insights, color: AppColors.accent),
-            const SizedBox(width: 8),
-            const Text(
-              'AI-ProGait',
-              style: TextStyle(fontWeight: FontWeight.bold, letterSpacing: 0.5),
-            ),
-            const SizedBox(width: 12),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              decoration: BoxDecoration(
-                color: AppColors.surfaceMuted,
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: const Text(
-                'PHÒNG LAB',
-                style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.textSecondary),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 16),
-            child: Center(
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                const ReportSmoothingSwitch(),
-                const SizedBox(width: 12),
-                _buildMenuButton(context, provider),
+    final compactScreen = MediaQuery.sizeOf(context).width < 900;
+    final mode = _mode ?? (compactScreen ? 1 : 2);
+    final patient = provider.activePatient;
+    final overlay = MediaQuery.sizeOf(context).width < 620 && mode == 2;
+    final width = mode == 2
+        ? 205.0
+        : mode == 1
+            ? 64.0
+            : 0.0;
+    void restore() =>
+        setState(() => _mode = _previous ?? (compactScreen ? 1 : 2));
+    void hide() => setState(() {
+          _previous = mode;
+          _mode = 0;
+        });
+    Widget destination(int index) {
+      final selected = provider.activeTabIndex == index;
+      return Padding(
+          padding: const EdgeInsets.fromLTRB(6, 3, 6, 3),
+          child: Tooltip(
+              message: index == 2 ? 'Scan' : context.tr(_labels[index]),
+              child: Material(
+                  color:
+                      selected ? const Color(0xff255cd3) : Colors.transparent,
+                  borderRadius: BorderRadius.circular(9),
+                  child: InkWell(
+                      borderRadius: BorderRadius.circular(9),
+                      onTap: () {
+                        _handleMenuSelection(context, provider, index);
+                        if (overlay) setState(() => _mode = 1);
+                      },
+                      child: SizedBox(
+                          height: 48,
+                          child: Row(
+                              mainAxisAlignment: mode == 2
+                                  ? MainAxisAlignment.start
+                                  : MainAxisAlignment.center,
+                              children: [
+                                if (mode == 2) const SizedBox(width: 14),
+                                Icon(_icons[index],
+                                    size: 21, color: Colors.white),
+                                if (mode == 2) ...[
+                                  const SizedBox(width: 12),
+                                  Flexible(
+                                      child: Text(_labels[index],
+                                          translate: index != 2,
+                                          style: const TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                              color: Colors.white)))
+                                ],
+                              ]))))));
+    }
+
+    final menu = ColoredBox(
+        key: ValueKey(mode == 2 ? 'nav-expanded' : 'nav-compact'),
+        color: const Color(0xff112642),
+        child: Column(children: [
+          SizedBox(
+              height: 56,
+              child:
+                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                const Icon(Icons.insights, color: Color(0xff96e2ff)),
+                if (mode == 2) ...[
+                  const SizedBox(width: 10),
+                  const Flexible(
+                      child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text('AI-ProGait',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700))))
+                ],
+              ])),
+          const Divider(color: Color(0xff34506c), height: 1),
+          Expanded(
+              child: ListView(
+                  padding: const EdgeInsets.only(top: 14),
+                  children: [for (int i = 0; i < 5; i++) destination(i)])),
+          destination(5),
+          IconButton(
+              tooltip: mode == 2 ? 'Thu gọn menu' : 'Mở rộng menu',
+              onPressed: () => setState(() => _mode = mode == 2 ? 1 : 2),
+              icon: Icon(
+                  mode == 2
+                      ? Icons.keyboard_double_arrow_left
+                      : Icons.keyboard_double_arrow_right,
+                  color: Colors.white)),
+        ]));
+    return CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.escape): () {
+            if (ModalRoute.of(context)?.isCurrent != true) return;
+            if (mode == 0) {
+              restore();
+            } else if (overlay) {
+              setState(() => _mode = 1);
+            }
+          }
+        },
+        child: Focus(
+            autofocus: true,
+            child: Scaffold(
+                body: Stack(children: [
+              Row(children: [
+                SizedBox(
+                    width: overlay ? 0 : width,
+                    child: mode == 0 || overlay ? null : menu),
+                Expanded(
+                    child: Column(children: [
+                  SizedBox(
+                      height: 54,
+                      child: AppBar(
+                          automaticallyImplyLeading: false,
+                          backgroundColor: Colors.white,
+                          titleSpacing: 0,
+                          leading: IconButton(
+                              tooltip: mode == 0 ? 'Hiện menu' : 'Ẩn menu',
+                              onPressed: mode == 0 ? restore : hide,
+                              icon: Icon(
+                                  mode == 0 ? Icons.menu : Icons.open_in_full)),
+                          title: Text(
+                              patient == null
+                                  ? _labels[provider.activeTabIndex]
+                                  : '${patient.name}   ›   ${patient.prostheticLeg.name == "left" ? "Chân giả trái" : "Chân giả phải"}   ›   ${_labels[provider.activeTabIndex]}',
+                              translate: provider.activeTabIndex != 2,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 14)),
+                          actions: [
+                            Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: Center(
+                                    child: _buildMenuButton(context, provider)))
+                          ])),
+                  Expanded(
+                      child: TabBarView(
+                          controller: _tabController,
+                          physics: const NeverScrollableScrollPhysics(),
+                          children: const [
+                        TabPatients(),
+                        TabPrepareSession(),
+                        TabScan(),
+                        TabAnalysis(),
+                        TabHistory(useRecordingSources: true),
+                        DeviceStatus()
+                      ])),
+                ])),
               ]),
-            ),
-          ),
-        ],
-      ),
-      body: TabBarView(
-        controller: _tabController,
-        physics:
-            const NeverScrollableScrollPhysics(), // prevent swiping gestures during active workflows
-        children: const [
-          TabPatients(),
-          TabPrepareSession(),
-          TabScan(),
-          TabAnalysis(),
-          TabHistory(),
-          Center(child: Text('Tab 6: Chọn bài tập (Để sau)')),
-          Center(child: Text('Tab 7: Luyện tập phục hồi (Để sau)')),
-          Center(child: Text('Tab 8: Tổng kết luyện tập (Để sau)')),
-        ],
-      ),
-    );
+              if (overlay) ...[
+                Positioned.fill(
+                    child: GestureDetector(
+                        onTap: () => setState(() => _mode = 1),
+                        child: const ColoredBox(color: Colors.black26))),
+                Positioned(
+                    left: 0, bottom: 0, top: 0, width: width, child: menu)
+              ],
+            ]))));
   }
+
+  int? _mode, _previous;
+  static const _labels = [
+    'Người bệnh',
+    'Chuẩn bị',
+    'Scan',
+    'Phân tích',
+    'Lịch sử',
+    'Thiết bị'
+  ];
+  static const _icons = [
+    Icons.people_outline,
+    Icons.assignment_turned_in_outlined,
+    Icons.videocam_outlined,
+    Icons.show_chart_rounded,
+    Icons.history,
+    Icons.bluetooth
+  ];
 }

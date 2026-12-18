@@ -8,7 +8,8 @@ def build_simulation(manifest):
     fps = manifest['cameraPreview']['fps']
     candidates = []
     for side in ('left', 'right'):
-        values = manifest['cameraPreview']['signals'][side + 'Knee']['filtered']
+        # Keep illustrative phase timing independent of the chart filter.
+        values = manifest['cameraPreview']['signals'][side + 'Knee']['raw']
         # Missing camera observations must never create peak candidates.
         valid = np.array([v is not None for v in values])
         a = np.array([v if v is not None else 0 for v in values])
@@ -17,11 +18,14 @@ def build_simulation(manifest):
             if valid[max(0, i-3):i+4].all():
                 candidates.append({'side': side, 'time': round(i/fps, 4),
                                    'source': 'camera_knee_peak_estimate'})
-    anchors = []
+    # A small early knee peak can otherwise block every subsequent step.
+    # Select a continuous alternating run, without inventing missed events.
+    runs = []
     for item in sorted(candidates, key=lambda x: x['time']):
-        if not anchors or (item['side'] != anchors[-1]['side'] and
-                           .3 <= item['time']-anchors[-1]['time'] <= .9):
-            anchors.append(item)
+        previous = (run for run in runs if item['side'] != run[-1]['side']
+                    and .3 <= item['time'] - run[-1]['time'] <= .9)
+        runs.append(max(previous, key=len, default=[]) + [item])
+    anchors = max(runs, key=len, default=[])
     if len(anchors) < 3:
         raise ValueError('Insufficient alternating camera knee peaks')
     times = np.array([a['time'] for a in anchors])

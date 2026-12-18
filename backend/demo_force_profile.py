@@ -10,7 +10,7 @@ REGIONS = ("heel", "midfoot", "forefoot")
 BODY_WEIGHT = 60 * 9.80665
 STANDING_FOOT_FORCE = BODY_WEIGHT / 2
 RIGHT_PEAK = 610.0
-LEFT_REGION_SCALES = np.array([.98, .97, .95])
+LEFT_REGION_SCALES = np.array([.979, .97, .9505])
 PAIR_VARIATIONS = {
     "left": (1.0, .993, 1.007),
     "right": (1.0, .992, 1.008),
@@ -40,6 +40,26 @@ def _force_envelope():
             loads[index] + (loads[index + 1] - loads[index]) * local
         )
     return phase, envelope
+
+
+def _left_region_template(phase, regions):
+    """Slightly stagger the demo's three load-transfer phases on the left."""
+    shifts = (.035, -.025, .030)
+    shifted = np.array([
+        np.interp(
+            np.clip(phase + shift * np.sin(np.pi * phase), 0, 1),
+            phase,
+            regions[index],
+        ) * LEFT_REGION_SCALES[index]
+        for index, shift in enumerate(shifts)
+    ])
+
+    def bump(center, width):
+        return np.exp(-0.5 * ((phase - center) / width) ** 2)
+
+    shifted[0] *= 1 - .05 * bump(.13, .018) + .10 * bump(.27, .035)
+    shifted[2] *= 1 + .06 * bump(.55, .035) - .06 * bump(.77, .025)
+    return shifted
 
 
 def _reference_weights(original):
@@ -112,6 +132,11 @@ def demo_force_analysis(source, window=0):
 
     phase, base_total = _force_envelope()
     weights = _reference_weights(original)
+    right_template = weights * base_total
+    regional_templates = {
+        "right": right_template,
+        "left": _left_region_template(phase, right_template),
+    }
     first_contact, step_interval, stance = _recording_timing(original)
     cycle = step_interval * 2
     count = len(original)
@@ -127,10 +152,7 @@ def demo_force_analysis(source, window=0):
             ("right", 0.0),
         ):
             variation = PAIR_VARIATIONS[side][index % 3]
-            region_scales = LEFT_REGION_SCALES if side == "left" else np.ones(3)
-            region_values = (
-                weights * base_total * variation * region_scales[:, None]
-            )
+            region_values = regional_templates[side] * variation
             total = region_values.sum(axis=0)
             curves = {
                 region: region_values[region_index].round(4).tolist()
@@ -187,16 +209,15 @@ def demo_force_analysis(source, window=0):
         if elapsed > stance:
             return np.zeros(3)
         local_phase = elapsed / stance
-        region_scales = LEFT_REGION_SCALES if side == "left" else np.ones(3)
         variation = PAIR_VARIATIONS[side][
             min(max(cycle_index, 0), count - 1) % 3
         ]
         return np.array(
             [
-                np.interp(local_phase, phase, weights[index] * base_total)
+                np.interp(local_phase, phase, regional_templates[side][index])
                 for index in range(3)
             ]
-        ) * region_scales * variation
+        ) * variation
 
     def replay_values(time_value, side):
         if time_value < walk_start - transition:

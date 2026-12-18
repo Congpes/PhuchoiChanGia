@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Deque, Dict, Iterable, List, Optional
 
 import numpy as np
 
+from measurement_smoothing import force_signals, preserve_phase_extrema
 from step_events import pair_step_intervals
 
 
@@ -21,6 +23,43 @@ VALID_WINDOWS = (0, 5, 7)
 PEAK_FORE_FALLBACK_START_PERCENT = 65.0
 MAX_PAIR_CONTACT_GAP_SECONDS = 1.6
 MIN_PAIRS_FOR_STEADY_STATE_FILTER = 5
+
+
+def force_replay(samples):
+    """Create independent replay frames at native timestamps, without mutating ADC.
+
+    Keep every sample. Dropping frames to reach a fixed playback FPS can remove
+    a peak even if the filter kept it. Never mix a changed tare or sensor.
+    """
+    def profile(row):
+        return tuple(row.get(key) for key in (
+            "deviceId", "unit", "forceSource", "calibrationId", "zeroRevision",
+            "zeroApplied", "zeroCollecting", "connectionId", "syncSegment",
+        )) + (np.shape(row.get("forceValues", [])),)
+
+    frames = []
+    rates = []
+    for side in ("left", "right"):
+        rows = (r for r in samples if r["side"] == side)
+        for _, group in groupby(rows, key=profile):
+            block = list(group)
+            times = [r["time"] for r in block]
+            intervals = np.diff(times)
+            rates.extend(intervals[intervals > 0])
+            regions = {key: [r["regions"].get(key, 0.0) for r in block] for key in REGIONS}
+            matrices = [r.get("forceValues") or [] for r in block]
+            filtered, maps = force_signals(times, regions, matrices)
+            for i, r in enumerate(block):
+                frames.append({
+                    "time": r["time"], "side": side, "unit": r.get("unit", "N_estimated"),
+                    "regions": {key: filtered[key][i] for key in REGIONS},
+                    "values": r.get("values", []), "forceValues": maps[i],
+                    "syncSegment": r.get("syncSegment"),
+                    "sequence": r.get("sequence"), "sampledAt": r.get("sampledAt"),
+                    "transportLatencyMs": r.get("transportLatencyMs"),
+                })
+    frames.sort(key=lambda row: row["time"])
+    return frames, (round(1 / float(np.median(rates)), 3) if rates else None)
 
 
 def force_symmetry_index(left_peak: float, right_peak: float) -> Optional[float]:
@@ -429,6 +468,13 @@ class FsrStepPipeline:
         self.window_size = value
         return value
 
+    def interrupt(self, side):
+        """A new continuous block cannot finish an earlier stance or swing."""
+        if self._sides[side].active:
+            self._reject_contact(side)
+            self._rejected_steps[side] += 1
+        self._sides[side] = _SideState()
+
     def add_sample(
         self,
         side: str,
@@ -603,6 +649,11 @@ class FsrStepPipeline:
                 counts[reason] = int(counts.get(reason, 0)) + 1
             self._reject_contact(side)
             return
+        # Contact/release, acceptance, impulse and peak metrics above/below use
+        # original measurements. Filter only the accepted physical stance.
+        filtered, _ = force_signals(sample_times, raw_regions)
+        curves = {name: preserve_phase_extrema(curves[name], _normalize(values, timestamps=sample_times))
+                  for name, values in filtered.items()}
         self._completed_steps[side] += 1
         step = {
             "side": side,
@@ -692,9 +743,9 @@ class FsrStepPipeline:
         """Return every completed stance pair retained in this session."""
         return list(self._pairs)
 
-    def snapshot(self, *, healthy_leg: str = "LEFT", prosthetic_leg: str = "RIGHT") -> dict:
+    def snapshot(self, *, healthy_leg: str = "LEFT", prosthetic_leg: str = "RIGHT", pairs=None) -> dict:
         transition_exclusions = []
-        pairs = list(self._pairs)[-self.window_size :]
+        pairs = (list(self._pairs) if pairs is None else pairs)[-self.window_size :]
         latest_pair = pairs[-1] if pairs else None
         return {
             "unit": self.force_unit,
