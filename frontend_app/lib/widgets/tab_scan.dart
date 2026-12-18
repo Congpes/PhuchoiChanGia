@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
+import 'package:flutter/services.dart';
+import 'device_status.dart';
 
 import 'package:flutter/material.dart' hide Text;
 
@@ -10,11 +11,15 @@ import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 
 import '../models/analysis_segment.dart';
+import '../models/recording_history.dart';
 import '../models/gait_data.dart';
 import '../providers/session_provider.dart';
 import '../theme/app_theme.dart';
 import 'app_alert.dart';
-import 'pose_replay_overlay.dart';
+import 'camera_fsr_sync.dart';
+import '../demo/phone_reference.dart';
+import 'phone_demo_charts.dart';
+import 'synced_video_controls.dart';
 import 'realtime_chart_workspace.dart';
 
 import 'recording_timeline.dart';
@@ -78,20 +83,31 @@ class TabScan extends StatefulWidget {
 }
 
 class _TabScanState extends State<TabScan> {
-  static const String _referenceSessionId = 's-6c4a45bfdc';
-  static const String _referenceArchiveId = 'rec-44479af3887d';
-  static const String _referenceScanId = 'clip-333d9448';
-  static const String _referenceFsrScanId = 'clip-fd7a8f16';
-  static const String _referenceFrontalVideoId =
-      'be022810070947c191c2c44b50d5b6bc';
-  static const String _referenceSagittalVideoId =
-      '40242095de404c138e4544a00d7377d8';
-  static const double _referenceDurationSec = 38.1437304019928;
-  static const double _referencePlaybackRate = 0.8;
-  static const int _referenceAnalysisRevision = 5;
-
   final int _cameraStreamSession = DateTime.now().microsecondsSinceEpoch;
   bool _sidebarOpen = false;
+  final _liveHidden=<RealtimeChartType>{};
+  final _sampleHidden=<RealtimeChartType>{};
+  Set<RealtimeChartType> get _hidden=>_useReferenceReplay?_sampleHidden:_liveHidden;
+  String? _workspaceOwner;
+  void _hideCharts(){
+    setState((){
+      _hidden..clear()..addAll(_visibleCharts);
+      _visibleCharts.clear();
+      _sidebarOpen=false;
+    });
+  }
+  void _restoreCharts(){
+    setState((){
+      _visibleCharts.addAll(_hidden);_hidden.clear();
+    });
+  }
+  bool _escape(KeyEvent event){
+    if(event is! KeyDownEvent||event.logicalKey!=LogicalKeyboardKey.escape||!mounted||!_sidebarOpen||
+      context.read<SessionProvider>().activeTabIndex!=2||ModalRoute.of(context)?.isCurrent!=true) {
+      return false;
+    }
+    setState(()=>_sidebarOpen=false);return true;
+  }
   bool _chartsExpanded = true;
   bool? _camera0Connected;
   bool? _camera1Connected;
@@ -113,10 +129,7 @@ class _TabScanState extends State<TabScan> {
   int? _sagittalCameraIndex;
 
   bool _useReferenceReplay = false;
-  final ValueNotifier<double> _referenceReplayPosition = ValueNotifier(0);
-  Timer? _referenceReplayTimer;
-  DateTime? _referenceReplayEpoch;
-  int _referenceReplayGeneration = 0;
+  final _referenceVideo = SyncedVideoController();
   int _handledReferenceReplayRequest = 0;
   final List<_SavedRecording> _savedRecordings = [];
   String? _selectedRecordingId;
@@ -128,12 +141,28 @@ class _TabScanState extends State<TabScan> {
 
   final List<AnalysisSegment> _segments = [];
   String? _loadedSegmentSessionId;
-  bool _loadingSegments = false;
+  int _segmentGeneration = 0;
+  String? _scanArchive(SessionProvider p) => _useReferenceReplay ? null
+      : _selectedRecordingId ?? p.recordingArchiveId;
+  String _segmentKey(SessionProvider p) =>
+      '${p.activePatient?.id}/${p.activeSession?.id}/${_scanArchive(p)}';
   final Set<RealtimeChartType> _selectedCharts = {};
+  final Set<RealtimeChartType> _referenceCharts = {RealtimeChartType.kneeCycle};
+
+  static const _referenceAngles = {
+    RealtimeChartType.kneeCycle: PhoneDemoAngle.knee,
+    RealtimeChartType.hipCycle: PhoneDemoAngle.hip,
+    RealtimeChartType.trunkCycle: PhoneDemoAngle.trunk,
+    RealtimeChartType.lateralTrunkCycle: PhoneDemoAngle.lateralTrunk,
+  };
+
+  Set<RealtimeChartType> get _visibleCharts =>
+      _useReferenceReplay ? _referenceCharts : _selectedCharts;
 
   @override
   void initState() {
     super.initState();
+    HardwareKeyboard.instance.addHandler(_escape);
     _pollCameraStatus();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -147,61 +176,26 @@ class _TabScanState extends State<TabScan> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_escape);
     _cameraTimer?.cancel();
-    _referenceReplayTimer?.cancel();
-    _referenceReplayPosition.dispose();
+    _referenceVideo.dispose();
     super.dispose();
   }
 
   void _selectVideoSource(String value) {
     if (!mounted) return;
     final useReference = value == 'reference';
-    _referenceReplayTimer?.cancel();
-    _referenceReplayTimer = null;
-    _referenceReplayEpoch = null;
-
+    _referenceVideo.pause();
+    _referenceVideo.seek(0);
+    if (useReference) _referenceVideo.play();
     setState(() {
+      if(!useReference&&(_usingPlaybackSource||value.startsWith('saved:'))){
+        _selectedCharts.clear();_liveHidden.clear();
+      }
       _useReferenceReplay = useReference;
       _selectedRecordingId =
           value.startsWith('saved:') ? value.substring(6) : null;
-      if (useReference) {
-        _referenceReplayGeneration += 1;
-        // Always keep the archived, real FSR sample visible beside the two
-        // reference cameras. The label states that it is not time-synced to
-        // this camera recording.
-        _selectedCharts.add(RealtimeChartType.pressure);
-      }
     });
-
-    if (!useReference) {
-      _referenceReplayPosition.value = 0;
-      return;
-    }
-    _referenceReplayPosition.value = 0;
-    _referenceReplayEpoch = DateTime.now();
-    _referenceReplayTimer = Timer.periodic(
-      const Duration(milliseconds: 100),
-      (_) {
-        final epoch = _referenceReplayEpoch;
-        if (epoch == null) return;
-        final elapsed = DateTime.now().difference(epoch).inMilliseconds / 1000;
-        _referenceReplayPosition.value =
-            (elapsed * _referencePlaybackRate) % _referenceDurationSec;
-      },
-    );
-  }
-
-  String _referenceVideoUrl(String videoId, String poseView) {
-    return 'http://127.0.0.1:8000/session-video/'
-        '$_referenceSessionId/$videoId'
-        '?start=0&end=${_referenceDurationSec.toStringAsFixed(4)}'
-        '&loop=true&rate=$_referencePlaybackRate'
-        '&pose_scan_id=$_referenceScanId'
-        '&pose_view=$poseView'
-        '&pose_revision=$_referenceAnalysisRevision'
-        '&joint_angles=${poseView == 'sagittal'}'
-        '&trunk_angle=true'
-        '&v=$_referenceReplayGeneration';
   }
 
   Future<void> _pollCameraStatus() async {
@@ -271,14 +265,12 @@ class _TabScanState extends State<TabScan> {
     }
     try {
       final response = await http
-          .get(Uri.parse('http://127.0.0.1:8000/gait/steps?window=5'))
+          .get(Uri.parse('http://127.0.0.1:8000/gait/lateral-trunk-feedback'))
           .timeout(const Duration(milliseconds: 1200));
       if (response.statusCode != 200 || !mounted) return;
       final body = jsonDecode(response.body) as Map<String, dynamic>;
-      final feedback = body['lateralTrunkFeedback'];
       setState(() {
-        _lateralTrunkFeedback =
-            feedback is Map ? Map<String, dynamic>.from(feedback) : null;
+        _lateralTrunkFeedback = body;
       });
     } catch (_) {
       // A brief backend interruption must not cover the camera preview.
@@ -536,10 +528,15 @@ class _TabScanState extends State<TabScan> {
   }
 
   Future<void> _loadSegments(String sessionId, {bool force = false}) async {
-    if (_loadingSegments || (!force && _loadedSegmentSessionId == sessionId)) {
-      return;
-    }
-    _loadingSegments = true;
+    if (!mounted) return;
+    final provider=context.read<SessionProvider>();
+    final archive=_scanArchive(provider);
+    final key=_segmentKey(provider);
+    if (provider.activeSession?.id!=sessionId ||
+        (!force && _loadedSegmentSessionId==key)) {return;}
+    final token=++_segmentGeneration;
+    _loadedSegmentSessionId=key;
+    if (archive==null) return;
     try {
       final response = await http
           .get(Uri.parse(
@@ -551,7 +548,9 @@ class _TabScanState extends State<TabScan> {
           .whereType<Map<String, dynamic>>()
           // The complete recording is created automatically when recording
           // stops. This list is reserved for user-defined marker clips.
-          .where((item) => item['scanType'] != 'full_recording')
+          .where((item) => item['scanType'] != 'full_recording' &&
+              item['archiveId']==archive && item['sessionId']==sessionId &&
+              item['patientId']==provider.activePatient?.id)
           .map((item) {
         return AnalysisSegment(
           start: (item['startOffsetSec'] as num?)?.toDouble() ?? 0,
@@ -559,17 +558,32 @@ class _TabScanState extends State<TabScan> {
           label: item['label']?.toString() ?? 'Đoạn phân tích',
         );
       }).toList();
-      if (!mounted) return;
+      if (!mounted || token!=_segmentGeneration || _segmentKey(provider)!=key) return;
       setState(() {
         _segments
           ..clear()
           ..addAll(segments);
-        _loadedSegmentSessionId = sessionId;
       });
     } catch (_) {
       // Keep the last visible list during a brief backend interruption.
-    } finally {
-      _loadingSegments = false;
+    }
+  }
+
+  Future<void> _inspectRecording(SessionProvider provider) async {
+    final archive=_scanArchive(provider);
+    final session=provider.activeSession?.id;
+    final patient=provider.activePatient?.id;
+    if(archive==null||patient==null||session==null)return;
+    try{
+      final data=await const HistoryRepository().load(patient,[session]);
+      if(!mounted || provider.activePatient?.id!=patient ||
+          provider.activeSession?.id!=session || archive!=_scanArchive(provider)) {return;}
+      final target=data.primary(session,archive);
+      if(target==null||!provider.openRecording(target)){
+        _message('Lượt này chưa sẵn sàng. Hãy kiểm tra trong Lịch sử.',error:true);
+      }
+    }catch(_){
+      _message('Không tải được lượt vừa chọn.',error:true);
     }
   }
 
@@ -608,7 +622,7 @@ class _TabScanState extends State<TabScan> {
               item.frontalUrl.isNotEmpty &&
               item.sagittalUrl.isNotEmpty)
           .toList();
-      if (!mounted) return;
+      if (!mounted || context.read<SessionProvider>().activeSession?.id!=sessionId) return;
       setState(() {
         _savedRecordings
           ..clear()
@@ -854,6 +868,7 @@ class _TabScanState extends State<TabScan> {
 
   Future<void> _startRecording(SessionProvider provider) async {
     final error = await provider.startContinuousRecording();
+    if (!mounted) return;
     if (error != null) {
       _message(error, error: true);
       return;
@@ -875,18 +890,22 @@ class _TabScanState extends State<TabScan> {
   Future<void> _stopRecording(SessionProvider provider) async {
     final hadPendingMarker = _pendingStart != null;
     final error = await provider.stopContinuousRecording();
+    if (!mounted) return;
     if (error != null) {
       _message(error, error: true);
       return;
     }
-    setState(() => _pendingStart = null);
+    setState((){
+      _pendingStart=null;
+      _selectedCharts.clear();_liveHidden.clear();
+    });
     final sessionId = provider.activeSession?.id;
     if (sessionId != null) {
       await _loadRecordings(sessionId, force: true);
       if (provider.activeSession?.isReference == true &&
-          _savedRecordings.isNotEmpty &&
+          _savedRecordings.any((r)=>r.id==provider.recordingArchiveId) &&
           mounted) {
-        setState(() => _selectedRecordingId = _savedRecordings.first.id);
+        setState(() => _selectedRecordingId = provider.recordingArchiveId);
       }
     }
     if (provider.lastRecordingWarnings.isNotEmpty && mounted) {
@@ -930,13 +949,18 @@ class _TabScanState extends State<TabScan> {
     SessionProvider provider,
     GaitSession session,
   ) async {
-    final now = session.recordingElapsedSec;
+    final now = provider.recordingPosition(session);
+    if (now == null) {
+      _message('Chưa nhận được thời gian ghi mới. Kiểm tra kết nối rồi đặt lại mốc.', error: true);
+      return;
+    }
     if (_pendingStart == null) {
       await provider.addMarker(
         session.id,
         offset: now,
         note: 'M\u1ed1c \u0111\u1ea7u \u0111o\u1ea1n ${_segments.length + 1}',
       );
+      if (!mounted || provider.activeSession?.id!=session.id || !session.isRecording) return;
       setState(() => _pendingStart = now);
       _message(
         '\u0110\u00e3 \u0111\u1eb7t m\u1ed1c \u0111\u1ea7u t\u1ea1i ${now.toStringAsFixed(1)} gi\u00e2y.',
@@ -985,6 +1009,16 @@ class _TabScanState extends State<TabScan> {
       return _empty(provider);
     }
 
+    final owner='${patient.id}/${session.id}';
+    if(owner!=_workspaceOwner){
+      if(_workspaceOwner!=null){
+       _selectedRecordingId=null;_useReferenceReplay=false;_pendingStart=null;
+       _savedRecordings.clear();_recordingsSessionId=null;
+       _referenceCharts..clear()..add(RealtimeChartType.kneeCycle);
+       _sampleHidden.clear();_sidebarOpen=false;
+      }
+      _selectedCharts.clear();_liveHidden.clear();_workspaceOwner=owner;
+    }
     final scanIsActive = provider.activeTabIndex == 2;
     final referenceReplayRequested =
         provider.referenceReplayRequest != _handledReferenceReplayRequest;
@@ -1012,7 +1046,8 @@ class _TabScanState extends State<TabScan> {
     }
     _scanWasActive = scanIsActive;
 
-    if (_loadedSegmentSessionId != session.id && !_loadingSegments) {
+    if (_loadedSegmentSessionId != _segmentKey(provider)) {
+      _segments.clear();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _loadSegments(session.id);
       });
@@ -1027,7 +1062,11 @@ class _TabScanState extends State<TabScan> {
       color: AppColors.background,
       child: Column(
         children: [
-          _statusBar(provider, session),
+          LayoutBuilder(builder:(context,box)=>box.maxWidth<650
+            ? _compactStatus(provider,session):_statusBar(provider,session)),
+          if(scanIsActive&&!_usingPlaybackSource)const DeviceStatus(compact:true),
+          if (session.isRecording && !_usingPlaybackSource)
+            LiveSyncStrip(status: provider.cameraFsrSync),
           Expanded(
             child: Stack(
               children: [
@@ -1042,14 +1081,7 @@ class _TabScanState extends State<TabScan> {
                         ),
                       ),
                       if (_useReferenceReplay)
-                        ValueListenableBuilder<double>(
-                          valueListenable: _referenceReplayPosition,
-                          builder: (_, position, __) => RecordingTimeline(
-                            duration: position,
-                            totalDuration: _referenceDurationSec,
-                            segments: const [],
-                          ),
-                        )
+                        SyncedVideoControls(controller: _referenceVideo)
                       else
                         RecordingTimeline(
                           duration: session.recordingElapsedSec,
@@ -1102,6 +1134,15 @@ class _TabScanState extends State<TabScan> {
     );
   }
 
+  Widget _compactStatus(SessionProvider provider,GaitSession session){
+    return Row(children:[
+      Expanded(child:Text(session.isRecording?_clock(session.recordingElapsedSec):_usingPlaybackSource?'Xem lại':'Scan',textAlign:TextAlign.center)),
+      if(session.isRecording)...[
+       IconButton(tooltip:_pendingStart==null?'Đặt mốc đầu':'Mốc cuối và lưu',onPressed:provider.isLoading?null:()=>_toggleMarker(provider,session),icon:Icon(_pendingStart==null?Icons.flag_outlined:Icons.flag)),
+       FilledButton.icon(onPressed:()=>_stopRecording(provider),style:FilledButton.styleFrom(backgroundColor:AppColors.critical),icon:const Icon(Icons.stop),label:const Text('Dừng')),
+      ]else FilledButton.icon(onPressed:provider.isLoading||_usingPlaybackSource?null:_cameraConfigured?()=>_startRecording(provider):_showCameraSetupDialog,icon:const Icon(Icons.fiber_manual_record,size:14),label:const Text('Ghi hình')),
+    ]);
+  }
   Widget _statusBar(
     SessionProvider provider,
     GaitSession session,
@@ -1131,13 +1172,13 @@ class _TabScanState extends State<TabScan> {
             ),
           ),
           const SizedBox(width: 9),
-          Text(
+          Flexible(child:          Text(
             recording
                 ? session.isReference
                     ? 'Đang thu video mẫu'
                     : '\u0110ang ghi'
                 : _useReferenceReplay
-                    ? 'Video mẫu · khung xương camera · 0,8× · FSR'
+                    ? 'Video mẫu · RTMPose-x'
                     : savedRecording != null
                         ? session.isReference
                             ? 'Video mẫu ${savedRecording.referenceStatus == 'approved' ? 'đã duyệt' : 'chờ duyệt'} · ${savedRecording.duration.toStringAsFixed(1)} s'
@@ -1147,7 +1188,7 @@ class _TabScanState extends State<TabScan> {
               fontSize: 13,
               fontWeight: FontWeight.w600,
             ),
-          ),
+          )),
           if (recording) ...[
             const SizedBox(width: 12),
             Text(
@@ -1223,9 +1264,9 @@ class _TabScanState extends State<TabScan> {
               ),
               const SizedBox(width: 8),
             ],
-            if (_segments.isNotEmpty || session.scans.isNotEmpty) ...[
+            if (!session.isRecording && _scanArchive(provider)!=null) ...[
               TextButton.icon(
-                onPressed: () => provider.setTabIndex(3),
+                onPressed: () => _inspectRecording(provider),
                 icon: const Icon(Icons.analytics_outlined, size: 16),
                 label: const Text('XEM PH\u00c2N T\u00cdCH'),
               ),
@@ -1259,7 +1300,7 @@ class _TabScanState extends State<TabScan> {
   Widget _workspaceToolbar(GaitSession session) {
     final savedRecording = _selectedRecording;
     final sourceLabel = _useReferenceReplay
-        ? 'VIDEO MẪU 0,8×'
+        ? 'VIDEO MẪU'
         : savedRecording != null
             ? savedRecording.isReference
                 ? 'VIDEO MẪU ${savedRecording.referenceStatus == 'approved' ? 'ĐÃ DUYỆT' : 'BẢN NHÁP'}'
@@ -1267,20 +1308,27 @@ class _TabScanState extends State<TabScan> {
             : 'CAMERA TH\u1eacT';
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxWidth < 760;
+        final compact = constraints.maxWidth < 1250 || MediaQuery.textScalerOf(context).scale(12)>12;
         return SizedBox(
-          height: 34,
-          child: Row(
+          height: 40,
+          child: SingleChildScrollView(scrollDirection:Axis.horizontal,child:ConstrainedBox(constraints:BoxConstraints(minWidth:constraints.maxWidth),child:IntrinsicWidth(child:Row(
             children: [
-              IconButton(
+              TextButton(
+                onPressed:_selectedRecording!=null?null:()=>setState(()=>_sidebarOpen=!_sidebarOpen),
+                child:Text('Biểu đồ (${_visibleCharts.length})')),
+              if(_visibleCharts.isNotEmpty)
+                IconButton(tooltip:'Ẩn tất cả',icon:const Icon(Icons.visibility_off_outlined,size:18),onPressed:_hideCharts)
+              else if(_hidden.isNotEmpty)
+                IconButton(tooltip:'Mở lại',icon:const Icon(Icons.restore,size:18),onPressed:_restoreCharts),
+              if(!compact)IconButton(
                 onPressed: () => setState(() => _sidebarOpen = !_sidebarOpen),
                 icon: const Icon(Icons.menu, size: 20),
                 tooltip: context.tr('M\u1edf menu'),
                 visualDensity: VisualDensity.compact,
               ),
-              Text(
-                compact ? 'SCAN' : 'SCAN / GAIT ANALYSIS',
-                style: const TextStyle(
+              if(!compact)const Text(
+                'SCAN',
+                style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
                   color: AppColors.textSecondary,
@@ -1314,7 +1362,7 @@ class _TabScanState extends State<TabScan> {
                   message: context.tr(
                     _useReferenceReplay
                         ? 'Trở về hai camera đang kết nối'
-                        : 'Phát bộ $_referenceArchiveId như nguồn camera trực tiếp',
+                        : 'Phát cặp video tham chiếu chính diện và góc ngang',
                   ),
                   child: OutlinedButton.icon(
                     onPressed: session.isRecording
@@ -1371,7 +1419,7 @@ class _TabScanState extends State<TabScan> {
                       dense: true,
                       leading: Icon(Icons.play_circle_outline),
                       title: Text('Video mẫu'),
-                      subtitle: Text('2 camera + khung xương + FSR · 0,8×'),
+                      subtitle: Text('Chính diện và góc ngang'),
                     ),
                   ),
                   for (final item in _savedRecordings)
@@ -1495,17 +1543,9 @@ class _TabScanState extends State<TabScan> {
                 _cameraSyncChip(),
                 const SizedBox(width: 12),
               ],
-              if (!compact && _selectedCharts.isNotEmpty)
-                Text(
-                  '${_selectedCharts.length} bi\u1ec3u \u0111\u1ed3 \u0111ang hi\u1ec3n th\u1ecb',
-                  style: const TextStyle(
-                    fontSize: 9,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
               if (!compact) const SizedBox(width: 12),
             ],
-          ),
+          )))),
         );
       },
     );
@@ -1515,58 +1555,12 @@ class _TabScanState extends State<TabScan> {
     required Patient patient,
     required GaitSession session,
   }) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        if (_selectedCharts.isEmpty) {
-          return _cameraWorkspace(session);
-        }
-
-        if (constraints.maxWidth < 900) {
-          return Column(
-            children: [
-              Expanded(
-                flex: 5,
-                child: _cameraWorkspace(
-                  session,
-                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 3),
-                ),
-              ),
-              Expanded(
-                flex: 6,
-                child: _chartWorkspace(
-                  patient,
-                  margin: const EdgeInsets.fromLTRB(8, 3, 8, 7),
-                ),
-              ),
-            ],
-          );
-        }
-
-        final availableWidth = max(0.0, constraints.maxWidth - 24);
-        final preferredChartWidth = availableWidth * 0.46;
-        final chartWidth = availableWidth < 1220
-            ? preferredChartWidth
-            : preferredChartWidth.clamp(560.0, 860.0).toDouble();
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: _cameraWorkspace(
-                session,
-                padding: const EdgeInsets.fromLTRB(12, 0, 5, 7),
-              ),
-            ),
-            SizedBox(
-              width: chartWidth,
-              child: _chartWorkspace(
-                patient,
-                margin: const EdgeInsets.fromLTRB(5, 0, 12, 7),
-              ),
-            ),
-          ],
-        );
-      },
-    );
+    final show=_visibleCharts.isNotEmpty&&_selectedRecording==null;
+    // Keep the same parent chain, key and stream URL as chart selections change.
+    return LayoutBuilder(builder:(context,box)=>Column(children:[
+     Expanded(child:_cameraWorkspace(session)),
+     if(show)SizedBox(height:(box.maxHeight*0.48).clamp(255.0,double.infinity).clamp(0.0, box.maxHeight*0.56).toDouble(),child:_chartWorkspace(patient,margin:const EdgeInsets.fromLTRB(8,0,8,6))),
+    ]));
   }
 
   Widget _cameraSyncChip() {
@@ -1622,63 +1616,53 @@ class _TabScanState extends State<TabScan> {
     GaitSession session, {
     EdgeInsetsGeometry padding = const EdgeInsets.fromLTRB(12, 0, 12, 7),
   }) {
+    // TabBarView can retain this page. Release preview widgets while hidden;
+    // capture and pose processing continue independently in the backend.
+    if (!_usingPlaybackSource &&
+        context.read<SessionProvider>().activeTabIndex != 2) {
+      return const SizedBox.shrink();
+    }
     final savedRecording = _selectedRecording;
     return Padding(
       padding: padding,
       child: Column(
         children: [
-          _lateralTrunkGuidance(),
+          if (!_useReferenceReplay) _lateralTrunkGuidance(),
           Expanded(
-            child: Row(
+            child: Flex(direction:MediaQuery.sizeOf(context).width<650?Axis.vertical:Axis.horizontal,
               children: [
                 Expanded(
                   child: _cameraCard(
-                    title: _useReferenceReplay
-                        ? 'VIDEO MẪU · CHÍNH DIỆN'
-                        : savedRecording != null
-                            ? 'VIDEO \u0110\u00c3 L\u01afU \u00b7 CH\u00cdNH DI\u1ec6N'
-                            : 'CH\u00cdNH DI\u1ec6N · CAM ${_frontalCameraIndex ?? '—'}',
+                    title: 'Chính diện',
                     url: _useReferenceReplay
-                        ? _referenceVideoUrl(
-                            _referenceFrontalVideoId,
-                            'frontal',
-                          )
+                        ? phoneReferenceFrontal
                         : savedRecording != null
                             ? 'http://127.0.0.1:8000${savedRecording.frontalUrl}&loop=true'
                             : 'http://127.0.0.1:8000/video_feed_0?preview=$_cameraStreamSession',
                     connected: _usingPlaybackSource ? true : _camera0Connected,
                     poseDetected:
                         _usingPlaybackSource ? true : _camera0PoseDetected,
-                    isVideoFile: false,
                     isSavedVideo: _useReferenceReplay || savedRecording != null,
                     isReferenceReplay: _useReferenceReplay,
-                    poseReplayView: null,
+                    referenceView: 'frontal',
                     session: session,
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 10,height:8),
                 Expanded(
                   child: _cameraCard(
-                    title: _useReferenceReplay
-                        ? 'VIDEO MẪU · MẶT PHẲNG DỌC'
-                        : savedRecording != null
-                            ? 'VIDEO \u0110\u00c3 L\u01afU \u00b7 M\u1eb6T PH\u1eb2NG D\u1eccC'
-                            : 'M\u1eb6T PH\u1eb2NG D\u1eccC · CAM ${_sagittalCameraIndex ?? '—'}',
+                    title: 'Mặt phẳng dọc',
                     url: _useReferenceReplay
-                        ? _referenceVideoUrl(
-                            _referenceSagittalVideoId,
-                            'sagittal',
-                          )
+                        ? phoneReferenceSagittal
                         : savedRecording != null
                             ? 'http://127.0.0.1:8000${savedRecording.sagittalUrl}&loop=true'
                             : 'http://127.0.0.1:8000/video_feed_1?preview=$_cameraStreamSession',
                     connected: _usingPlaybackSource ? true : _camera1Connected,
                     poseDetected:
                         _usingPlaybackSource ? true : _camera1PoseDetected,
-                    isVideoFile: false,
                     isSavedVideo: _useReferenceReplay || savedRecording != null,
                     isReferenceReplay: _useReferenceReplay,
-                    poseReplayView: null,
+                    referenceView: 'sagittal',
                     session: session,
                   ),
                 ),
@@ -1745,30 +1729,25 @@ class _TabScanState extends State<TabScan> {
     required String url,
     required bool? connected,
     bool? poseDetected,
-    bool isVideoFile = false,
     bool isSavedVideo = false,
     bool isReferenceReplay = false,
-    String? poseReplayView,
+    required String referenceView,
     required GaitSession session,
   }) {
-    final poseMissing = !isVideoFile &&
-        !isSavedVideo &&
-        connected == true &&
-        poseDetected == false;
+    final poseMissing =
+        !isSavedVideo && connected == true && poseDetected == false;
     final stateText = isReferenceReplay
-        ? 'Video mẫu · 0,8×'
+        ? 'RTMPose-x'
         : isSavedVideo
             ? 'Video \u0111\u00e3 l\u01b0u'
-            : isVideoFile
-                ? 'Video m\u1eabu \u00b7 4 c\u1eb7p \u00b7 0,8\u00d7'
-                : connected == null
-                    ? '\u0110ang k\u1ebft n\u1ed1i'
-                    : connected
-                        ? poseMissing
-                            ? 'Chưa nhận được tư thế'
-                            : '\u0110ang ho\u1ea1t \u0111\u1ed9ng'
-                        : 'M\u1ea5t t\u00edn hi\u1ec7u';
-    final stateColor = isVideoFile || isSavedVideo
+            : connected == null
+                ? '\u0110ang k\u1ebft n\u1ed1i'
+                : connected
+                    ? poseMissing
+                        ? 'Chưa nhận được tư thế'
+                        : '\u0110ang ho\u1ea1t \u0111\u1ed9ng'
+                    : 'M\u1ea5t t\u00edn hi\u1ec7u';
+    final stateColor = isSavedVideo
         ? AppColors.accent
         : connected == null
             ? AppColors.warning
@@ -1788,8 +1767,12 @@ class _TabScanState extends State<TabScan> {
       child: Stack(
         children: [
           Positioned.fill(
-            child: isVideoFile
-                ? createVideoFileWidget(url)
+            child: isReferenceReplay
+                ? createVideoFileWidget(
+                    url,
+                    controller: _referenceVideo,
+                    streamKey: referenceView,
+                  )
                 : isSavedVideo
                     ? createVideoStreamWidget(url)
                     : connected == true
@@ -1820,24 +1803,6 @@ class _TabScanState extends State<TabScan> {
                             ),
                           ),
           ),
-          if (isReferenceReplay && poseReplayView != null)
-            Positioned.fill(
-              child: ValueListenableBuilder<double>(
-                valueListenable: _referenceReplayPosition,
-                builder: (context, position, _) {
-                  return PoseReplayOverlay(
-                    key: ValueKey(
-                      '$_referenceScanId-$poseReplayView-'
-                      '$_referenceAnalysisRevision',
-                    ),
-                    scanId: _referenceScanId,
-                    view: poseReplayView,
-                    position: position,
-                    analysisRevision: _referenceAnalysisRevision,
-                  );
-                },
-              ),
-            ),
           Positioned(
             left: 9,
             top: 9,
@@ -1940,29 +1905,30 @@ class _TabScanState extends State<TabScan> {
           ),
           Expanded(
             child: _useReferenceReplay
-                ? ValueListenableBuilder<double>(
-                    valueListenable: _referenceReplayPosition,
-                    builder: (context, position, _) =>
-                        _realtimeChartContent(patient, position),
-                  )
-                : _realtimeChartContent(patient, 0),
+                ? _referenceChartContent(patient)
+                : _realtimeChartContent(patient),
           ),
         ],
       ),
     );
   }
 
-  Widget _realtimeChartContent(Patient patient, double replayPosition) {
+  Widget _referenceChartContent(Patient patient) {
+    final angles = {
+      for (final chart in _referenceCharts)
+        if (_referenceAngles[chart] case final angle?) angle,
+    };
+    return PhoneDemoCharts(controller: _referenceVideo, angles: angles);
+  }
+
+  Widget _realtimeChartContent(Patient patient) {
     return RealtimeChartWorkspace(
       selectedCharts: _selectedCharts,
+      onClose:(chart)=>setState((){_selectedCharts.remove(chart);_liveHidden.clear();}),
       healthySide: patient.healthyLeg.name,
       patientHeightCm: patient.heightCm,
       leftLegLengthCm: patient.leftLegLengthCm,
       rightLegLengthCm: patient.rightLegLengthCm,
-      gaitReplayScanId: _useReferenceReplay ? _referenceScanId : null,
-      fsrReplayScanId: _useReferenceReplay ? _referenceFsrScanId : null,
-      replayPosition: replayPosition,
-      replayFsrLabel: _useReferenceReplay ? 'FSR video mẫu' : null,
     );
   }
 
@@ -2045,33 +2011,39 @@ class _TabScanState extends State<TabScan> {
                         ),
                         children: [
                           for (final chart in RealtimeChartType.values)
-                            CheckboxListTile(
-                              dense: true,
-                              visualDensity: VisualDensity.compact,
-                              contentPadding:
-                                  const EdgeInsets.only(left: 28, right: 12),
-                              controlAffinity: ListTileControlAffinity.leading,
-                              value: _selectedCharts.contains(chart),
-                              title: Text(
-                                chart.selectionLabel,
-                                style: const TextStyle(fontSize: 11),
+                            if (!_useReferenceReplay ||
+                                _referenceAngles.containsKey(chart))
+                              CheckboxListTile(
+                                key:ValueKey('toggle-chart-${chart.index}'),
+                                dense: true,
+                                visualDensity: VisualDensity.compact,
+                                contentPadding:
+                                    const EdgeInsets.only(left: 28, right: 12),
+                                controlAffinity:
+                                    ListTileControlAffinity.leading,
+                                value: _visibleCharts.contains(chart),
+                                title: Text(
+                                  _useReferenceReplay
+                                      ? chart.label
+                                      : chart.selectionLabel,
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                onChanged: (checked) {
+                                  setState(() {
+                                    if (checked == true) {
+                                      _hidden.clear();
+                                      _visibleCharts.add(chart);
+                                    } else {
+                                      _visibleCharts.remove(chart);
+                                    }
+                                  });
+                                },
                               ),
-                              onChanged: (checked) {
-                                setState(() {
-                                  if (checked == true) {
-                                    _selectedCharts.add(chart);
-                                  } else {
-                                    _selectedCharts.remove(chart);
-                                  }
-                                });
-                              },
-                            ),
-                          if (_selectedCharts.isNotEmpty)
+                          if (_visibleCharts.isNotEmpty)
                             Align(
                               alignment: Alignment.centerRight,
                               child: TextButton(
-                                onPressed: () =>
-                                    setState(_selectedCharts.clear),
+                                onPressed: _hideCharts,
                                 child: const Text(
                                   'B\u1ece CH\u1eccN',
                                   style: TextStyle(fontSize: 10),

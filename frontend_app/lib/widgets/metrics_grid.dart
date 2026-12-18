@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart' hide Text;
 
 import '../l10n/localized_text.dart';
-import 'smoothed_line_chart.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'dart:math';
 
@@ -62,7 +61,6 @@ class _MetricsGridState extends State<MetricsGrid> {
       }
     }
 
-    final forceSymmetry = scan.plantarLoadSymmetry ?? 100.0;
     final leftHealthy = patient?.healthyLeg == LegSide.left;
     const groups = [
       ('knee', 'GỐI', Icons.directions_walk_outlined),
@@ -81,13 +79,6 @@ class _MetricsGridState extends State<MetricsGrid> {
         : kneeSymmetry < 90
             ? 'chấp nhận'
             : 'ổn định';
-    final forceColor = scan.plantarLoadSymmetry == null
-        ? AppColors.textSecondary
-        : forceSymmetry < 70
-            ? AppColors.critical
-            : forceSymmetry < 85
-                ? AppColors.warning
-                : AppColors.accentGreen;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -98,9 +89,7 @@ class _MetricsGridState extends State<MetricsGrid> {
               _buildKpiBar(
                 scan,
                 kneeSymmetry,
-                forceSymmetry,
                 kneeColor,
-                forceColor,
                 kneeStatus,
               ),
               const SizedBox(height: 8),
@@ -236,9 +225,7 @@ class _MetricsGridState extends State<MetricsGrid> {
   Widget _buildKpiBar(
     ScanResult scan,
     double kneeSymmetry,
-    double forceSymmetry,
     Color kneeColor,
-    Color forceColor,
     String kneeStatus,
   ) {
     final cards = [
@@ -266,22 +253,12 @@ class _MetricsGridState extends State<MetricsGrid> {
         icon: Icons.balance_outlined,
         color: kneeColor,
       ),
-      _buildKpiCard(
-        title: 'ĐỐI XỨNG INSOLE',
-        value: scan.plantarLoadSymmetry == null
-            ? '—'
-            : '${forceSymmetry.toStringAsFixed(1)}%',
-        subtitle:
-            scan.plantarLoadSymmetry == null ? 'chưa có FSR' : 'tải trái–phải',
-        icon: Icons.sensors_outlined,
-        color: forceColor,
-      ),
     ];
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final columns = constraints.maxWidth >= 860
-            ? 4
+            ? 3
             : constraints.maxWidth >= 300
                 ? 2
                 : 1;
@@ -589,7 +566,7 @@ class GaitChart extends StatelessWidget {
                 final compact = constraints.maxWidth < 520;
                 return Semantics(
                   label: '$title theo phần trăm chu kỳ camera chuẩn hóa',
-                  child: SmoothedLineChart(
+                  child: LineChart(
                     LineChartData(
                       minX: 0,
                       maxX: 100,
@@ -701,7 +678,7 @@ class GaitChart extends StatelessWidget {
                         ),
                       ),
                     ),
-                    duration: const Duration(milliseconds: 180),
+                    duration: Duration.zero,
                   ),
                 );
               },

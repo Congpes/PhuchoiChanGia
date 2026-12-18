@@ -2,7 +2,6 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart' hide Text;
 
 import '../l10n/localized_text.dart';
-import 'smoothed_line_chart.dart';
 
 import '../models/gait_data.dart';
 import '../theme/app_theme.dart';
@@ -78,7 +77,7 @@ class GaitChart extends StatelessWidget {
                       textAlign: TextAlign.center,
                     ),
                   )
-                : SmoothedLineChart(
+                : LineChart(
                     _buildChartData(primaryCurve!, secondaryCurve),
                     duration: Duration.zero,
                   ),

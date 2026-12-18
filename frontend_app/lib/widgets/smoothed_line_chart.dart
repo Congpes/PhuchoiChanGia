@@ -1,9 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 
-import '../l10n/app_language.dart';
-
-/// Shared presentation setting. Does not mutate measurements or derived metrics.
+/// Demo assets only. Web measurements arrive denoised at the source clock.
+/// A second filter in chart coordinates would change their peaks.
 final reportSmoothing = ValueNotifier<bool>(true);
 
 List<FlSpot> smoothReportSpots(List<FlSpot> source) {
@@ -41,23 +40,6 @@ List<FlSpot> smoothReportSpots(List<FlSpot> source) {
     start = end;
   }
   return result;
-}
-
-class ReportSmoothingSwitch extends StatelessWidget {
-  const ReportSmoothingSwitch({super.key});
-  @override
-  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
-        valueListenable: reportSmoothing,
-        builder: (context, enabled, _) => Tooltip(
-            message: context.tr(
-              'Làm mượt đường biểu đồ camera và FSR ở mọi tab. Không đổi dữ liệu lưu, peak hoặc bảng chỉ số. Tắt để bỏ lọc hiển thị; không tắt tiền xử lý cảm biến.',
-            ),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Switch(
-                  value: enabled,
-                  onChanged: (value) => reportSmoothing.value = value),
-            ])),
-      );
 }
 
 class SmoothedLineChart extends StatelessWidget {

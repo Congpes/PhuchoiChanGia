@@ -73,6 +73,11 @@ class PoseIdentityLock:
         if hasattr(target, "visibility"):
             target.visibility = source[3]
 
+    def landmarks_for_result(self, result, frame_at):
+        if getattr(result, 'use_model_coordinates', False):
+            return result.pose_landmarks
+        return self.update(result.pose_landmarks, frame_at)
+
     def update(self, landmarks, frame_at=None):
         if landmarks is None:
             return None

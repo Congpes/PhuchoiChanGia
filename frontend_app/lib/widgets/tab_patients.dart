@@ -1,666 +1,340 @@
 import 'package:flutter/material.dart' hide Text;
+import 'package:provider/provider.dart';
 
 import '../l10n/app_language.dart';
 import '../l10n/localized_text.dart';
-import 'package:provider/provider.dart';
-
-import 'app_alert.dart';
 import '../models/gait_data.dart';
-
 import '../providers/session_provider.dart';
 import '../theme/app_theme.dart';
+import 'app_alert.dart';
+import 'patient_record_details.dart';
 
-class TabPatients extends StatelessWidget {
+class TabPatients extends StatefulWidget {
   const TabPatients({super.key});
 
-  void _showAddPatientDialog(BuildContext context) {
-    showDialog(
+  @override
+  State<TabPatients> createState() => _TabPatientsState();
+}
+
+class _TabPatientsState extends State<TabPatients> {
+  bool _showDetailsOnNarrow = false;
+
+  Future<void> _showPatientDialog(Patient? patient) async {
+    final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (context) => const AddPatientDialog(),
+      builder: (context) => AddPatientDialog(patient: patient),
     );
+    if (saved == true && mounted) {
+      setState(() => _showDetailsOnNarrow = true);
+    }
   }
 
-  Future<void> _startReferenceCapture(
-    BuildContext context,
-    SessionProvider provider,
-  ) async {
-    final patient = provider.activePatient;
-    if (patient == null) {
-      AppAlert.show(
-        context,
-        'Hãy chọn hồ sơ người làm mẫu trước khi thu video tham chiếu.',
-        tone: AppAlertTone.error,
-      );
-      return;
-    }
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Thu video mẫu tham chiếu'),
-        content: Text(
-          'Tạo phiên thu mẫu cho ${patient.name}?\n\n'
-          'Phiên này vẫn dùng đầy đủ số đo hồ sơ, chuẩn bị hai camera, '
-          'quay, cắt đoạn và phân tích như phiên thường.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('HỦY'),
-          ),
-          FilledButton.icon(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            icon: const Icon(Icons.video_call_outlined, size: 18),
-            label: const Text('TẠO PHIÊN MẪU'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !context.mounted) return;
+  Future<void> _startSession() async {
+    final provider = context.read<SessionProvider>();
+    if (provider.activePatient == null || provider.isLoading) return;
     try {
-      await provider.startNewSession(isReference: true);
-      if (!context.mounted) return;
+      await provider.startNewSession();
+      if (!mounted) return;
       AppAlert.show(
         context,
-        'Đã tạo phiên mẫu. Đang chuyển sang chuẩn bị camera.',
+        'Khởi tạo phiên kiểm định mới thành công! Đang chuyển hướng...',
         tone: AppAlertTone.success,
       );
-    } catch (error) {
-      if (!context.mounted) return;
-      AppAlert.show(
-        context,
-        'Không tạo được phiên mẫu: $error',
-        tone: AppAlertTone.error,
-      );
+    } catch (_) {
+      if (!mounted) return;
+      AppAlert.show(context, 'Không tạo được phiên đánh giá.',
+          tone: AppAlertTone.error);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<SessionProvider>();
-    final patients = provider.patients;
-    final activePatient = provider.activePatient;
+    final patient = provider.activePatient;
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Left Column: Patient List
-        _PatientListPanel(
-          provider: provider,
-          patients: patients,
-          activePatient: activePatient,
-          onAddPressed: () => _showAddPatientDialog(context),
-          onReferencePressed: () => _startReferenceCapture(context, provider),
-        ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 860;
+        final showDetails = !wide && _showDetailsOnNarrow && patient != null;
+        final directory = _PatientDirectory(
+          patients: provider.patients,
+          selectedId: patient?.id,
+          isLoading: provider.isLoading,
+          unavailable: provider.patientListUnavailable,
+          onRefresh: provider.fetchPatients,
+          onSelected: (value) {
+            FocusManager.instance.primaryFocus?.unfocus();
+            provider.selectPatient(value);
+            setState(() => _showDetailsOnNarrow = true);
+          },
+        );
+        final details = patient == null
+            ? const Center(
+                child: Padding(
+                padding: EdgeInsets.all(20),
+                child: Text('Vui lòng chọn hoặc thêm bệnh nhân để tiếp tục',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: AppColors.textSecondary)),
+              ))
+            : PatientRecordDetails(
+                key: ValueKey(patient.id),
+                patient: patient,
+                onEdit: provider.isLoading
+                    ? null
+                    : () => _showPatientDialog(patient),
+                onNewSession: provider.isLoading ? null : _startSession,
+                onPrepare:()=>provider.setTabIndex(1),
+                onHistory:()=>provider.setTabIndex(4),
+                onOpenSession: (session) {
+                  provider.selectSession(session);
+                  provider.setTabIndex(3);
+                },
+              );
 
-        // Right Column: Patient Detail & Clinical Actions
-        Expanded(
-          child: activePatient == null
-              ? const Center(
-                  child: Text(
-                    'Vui lòng chọn hoặc thêm bệnh nhân để tiếp tục',
-                    style: TextStyle(color: AppColors.textSecondary),
-                  ),
-                )
-              : SingleChildScrollView(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _PatientDetailCard(patient: activePatient),
-                      const SizedBox(height: 32),
-                      const Text(
-                        'Hành động kiểm tra lâm sàng',
-                        style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.textPrimary),
-                      ),
-                      const SizedBox(height: 16),
-                      _ClinicalActionCard(
-                        patient: activePatient,
-                        provider: provider,
-                      ),
-                    ],
-                  ),
-                ),
-        ),
-      ],
-    );
-  }
-}
-
-/// Panel danh sách hồ sơ bệnh án bên trái
-class _PatientListPanel extends StatefulWidget {
-  const _PatientListPanel({
-    required this.provider,
-    required this.patients,
-    required this.activePatient,
-    required this.onAddPressed,
-    required this.onReferencePressed,
-  });
-
-  final SessionProvider provider;
-  final List<Patient> patients;
-  final Patient? activePatient;
-  final VoidCallback onAddPressed;
-  final VoidCallback onReferencePressed;
-
-  @override
-  State<_PatientListPanel> createState() => _PatientListPanelState();
-}
-
-class _PatientListPanelState extends State<_PatientListPanel> {
-  late final TextEditingController _searchController;
-  String _query = '';
-
-  @override
-  void initState() {
-    super.initState();
-    _searchController = TextEditingController();
-    _searchController.addListener(_onSearchChanged);
-  }
-
-  @override
-  void dispose() {
-    _searchController.dispose();
-    super.dispose();
-  }
-
-  void _onSearchChanged() {
-    setState(() {
-      _query = _searchController.text.trim().toLowerCase();
-    });
-  }
-
-  List<Patient> _getRecentPatients(List<Patient> patientsList) {
-    final sorted = List<Patient>.from(patientsList);
-    sorted.sort((a, b) {
-      final aTime = a.sessions.isNotEmpty
-          ? a.sessions
-              .map((s) => s.createdAt)
-              .reduce((curr, next) => curr.isAfter(next) ? curr : next)
-          : DateTime.fromMillisecondsSinceEpoch(0);
-      final bTime = b.sessions.isNotEmpty
-          ? b.sessions
-              .map((s) => s.createdAt)
-              .reduce((curr, next) => curr.isAfter(next) ? curr : next)
-          : DateTime.fromMillisecondsSinceEpoch(0);
-      if (aTime != bTime) {
-        return bTime.compareTo(aTime); // newest first
-      }
-      return b.id.compareTo(a.id); // fallback to ID descending
-    });
-    return sorted;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    List<Patient> displayPatients;
-    final isSearching = _query.isNotEmpty;
-
-    if (isSearching) {
-      displayPatients = widget.patients.where((p) {
-        return p.name.toLowerCase().contains(_query) ||
-            p.id.toLowerCase().contains(_query);
-      }).toList();
-    } else {
-      displayPatients = _getRecentPatients(widget.patients);
-    }
-
-    return Material(
-      color: AppColors.sidebar,
-      child: Container(
-        width: 320,
-        decoration: const BoxDecoration(
-          border: Border(right: BorderSide(color: AppColors.border)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(
-                  left: 16, right: 16, top: 16, bottom: 8),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(12, 18, 12, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
                 children: [
-                  const Expanded(
-                    child: Text(
-                      'Hồ sơ bệnh nhân',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style:
-                          TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  if (showDetails)
+                    IconButton(
+                      onPressed: () =>
+                          setState(() => _showDetailsOnNarrow = false),
+                      tooltip: context.tr('Về danh sách'),
+                      icon: const Icon(Icons.arrow_back),
+                    ),
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: const Text('Quản lý người bệnh',
+                          style: TextStyle(
+                              fontSize: 25, fontWeight: FontWeight.w700)),
                     ),
                   ),
                   const SizedBox(width: 8),
-                  IconButton(
-                    tooltip: context.tr('Thu video mẫu tham chiếu'),
-                    style: IconButton.styleFrom(
-                      backgroundColor:
-                          AppColors.warning.withValues(alpha: 0.12),
+                  if (wide)
+                    FilledButton.icon(
+                      onPressed: provider.isLoading
+                          ? null
+                          : () => _showPatientDialog(null),
+                      icon:
+                          const Icon(Icons.person_add_alt_1_outlined, size: 19),
+                      label: const Text('Thêm bệnh án mới'),
+                    )
+                  else
+                    IconButton.filled(
+                      onPressed: provider.isLoading
+                          ? null
+                          : () => _showPatientDialog(null),
+                      tooltip: context.tr('Thêm bệnh án mới'),
+                      icon: const Icon(Icons.person_add_alt_1_outlined),
                     ),
-                    onPressed: widget.onReferencePressed,
-                    icon: const Icon(
-                      Icons.video_call_outlined,
-                      color: AppColors.warning,
-                      size: 20,
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  IconButton(
-                    tooltip: context.tr('Thêm bệnh án mới'),
-                    style: IconButton.styleFrom(
-                      backgroundColor: AppColors.accent.withValues(alpha: 0.15),
-                    ),
-                    onPressed: widget.onAddPressed,
-                    icon: const Icon(Icons.add, color: AppColors.accent),
-                  ),
                 ],
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: TextFormField(
-                controller: _searchController,
-                decoration: InputDecoration(
-                  isDense: true,
-                  hintText: context.tr('Tìm kiếm bệnh nhân...'),
-                  prefixIcon: const Icon(Icons.search,
-                      size: 18, color: AppColors.textSecondary),
-                  suffixIcon: isSearching
-                      ? IconButton(
-                          icon: const Icon(Icons.clear, size: 16),
-                          onPressed: () => _searchController.clear(),
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(),
-                        )
-                      : null,
-                  contentPadding:
-                      const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-              ),
-            ),
-            const Divider(height: 1),
-            if (widget.patients.isNotEmpty)
-              Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Text(
-                  isSearching
-                      ? 'Kết quả tìm thấy (${displayPatients.length})'
-                      : 'Bệnh nhân gần đây',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.textSecondary,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-              ),
-            Expanded(
-              child: widget.provider.isLoading && widget.patients.isEmpty
-                  ? const Center(child: CircularProgressIndicator())
-                  : displayPatients.isEmpty
-                      ? Center(
-                          child: Text(
-                            isSearching
-                                ? 'Không tìm thấy kết quả'
-                                : 'Chưa có bệnh nhân nào',
-                            style:
-                                const TextStyle(color: AppColors.textSecondary),
-                          ),
-                        )
-                      : ListView.separated(
-                          itemCount: displayPatients.length,
-                          separatorBuilder: (context, index) =>
-                              const Divider(height: 1),
-                          itemBuilder: (context, index) {
-                            final p = displayPatients[index];
-                            final isSelected = widget.activePatient?.id == p.id;
-                            return ListTile(
-                              selected: isSelected,
-                              selectedTileColor:
-                                  AppColors.accent.withValues(alpha: 0.1),
-                              title: Text(
-                                p.name,
-                                translate: false,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold),
-                              ),
-                              subtitle: Text(
-                                'ID: ${p.id} | ${p.age} tuổi | Chân giả: ${p.prostheticLeg == LegSide.left ? 'Trái' : 'Phải'}',
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                              leading: CircleAvatar(
-                                backgroundColor: isSelected
-                                    ? AppColors.accent
-                                    : AppColors.panel,
-                                child: Icon(
-                                  Icons.person,
-                                  color: isSelected
-                                      ? AppColors.onAccent
-                                      : AppColors.textSecondary,
-                                ),
-                              ),
-                              onTap: () => widget.provider.selectPatient(p),
-                            );
-                          },
-                        ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Thẻ hiển thị thông tin hồ sơ chi tiết của bệnh nhân
-class _PatientDetailCard extends StatelessWidget {
-  const _PatientDetailCard({required this.patient});
-
-  final Patient patient;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: AppColors.panel,
-        border: Border.all(color: AppColors.border),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const CircleAvatar(
-                radius: 28,
-                backgroundColor: AppColors.accent,
-                child: Icon(Icons.person, size: 32, color: AppColors.onAccent),
-              ),
-              const SizedBox(width: 16),
+              const SizedBox(height: 18),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      patient.name,
-                      translate: false,
-                      style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.textPrimary),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Mã định danh bệnh án: ${patient.id}',
-                      style: const TextStyle(
-                          color: AppColors.textSecondary, fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 24),
-          const Divider(),
-          const SizedBox(height: 16),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final double itemWidth = constraints.maxWidth > 600
-                  ? (constraints.maxWidth - 72) / 7
-                  : (constraints.maxWidth - 24) / 2;
-              return Wrap(
-                spacing: 12,
-                runSpacing: 16,
-                children: [
-                  SizedBox(
-                      width: itemWidth,
-                      child: _buildDetailItem('Tuổi', '${patient.age} tuổi')),
-                  SizedBox(
-                      width: itemWidth,
-                      child: _buildDetailItem(
-                          'Chiều cao', '${patient.heightCm} cm')),
-                  SizedBox(
-                      width: itemWidth,
-                      child: _buildDetailItem(
-                          'Cân nặng', '${patient.weightKg} kg')),
-                  SizedBox(
-                    width: itemWidth,
-                    child: _buildDetailItem(
-                      'Dài chân trái',
-                      patient.leftLegLengthCm == null
-                          ? 'Chưa đo'
-                          : '${patient.leftLegLengthCm} cm',
-                    ),
-                  ),
-                  SizedBox(
-                    width: itemWidth,
-                    child: _buildDetailItem(
-                      'Dài chân phải',
-                      patient.rightLegLengthCm == null
-                          ? 'Chưa đo'
-                          : '${patient.rightLegLengthCm} cm',
-                    ),
-                  ),
-                  SizedBox(
-                    width: itemWidth,
-                    child: _buildDetailItem(
-                      'Chân lành sinh học',
-                      patient.healthyLeg == LegSide.left
-                          ? 'Chân Trái (L)'
-                          : 'Chân Phải (R)',
-                      color: patient.healthyLeg == LegSide.left
-                          ? AppColors.leftLeg
-                          : AppColors.rightLeg,
-                    ),
-                  ),
-                  SizedBox(
-                    width: itemWidth,
-                    child: _buildDetailItem(
-                      'Chân giả lắp đặt',
-                      patient.prostheticLeg == LegSide.left
-                          ? 'Chân Trái (L)'
-                          : 'Chân Phải (R)',
-                      color: patient.prostheticLeg == LegSide.left
-                          ? AppColors.leftLeg
-                          : AppColors.rightLeg,
-                    ),
-                  ),
-                ],
-              );
-            },
-          ),
-          const SizedBox(height: 20),
-          const Divider(),
-          const SizedBox(height: 12),
-          const Text('Tiền sử bệnh lý & Chấn thương',
-              style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                  color: AppColors.textSecondary)),
-          const SizedBox(height: 6),
-          Text(
-            patient.injuryHistory.isNotEmpty
-                ? patient.injuryHistory
-                : 'Chưa có thông tin tiền sử bệnh lý.',
-            translate: patient.injuryHistory.isEmpty,
-            style: const TextStyle(
-                fontSize: 14, color: AppColors.textSecondary, height: 1.4),
-          ),
-          const SizedBox(height: 16),
-          const Text('Mục tiêu điều trị & Căn chỉnh van',
-              style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                  color: AppColors.textSecondary)),
-          const SizedBox(height: 6),
-          Text(
-            patient.treatmentGoals.isNotEmpty
-                ? patient.treatmentGoals
-                : 'Chưa có thông tin mục tiêu điều trị.',
-            translate: patient.treatmentGoals.isEmpty,
-            style: const TextStyle(
-                fontSize: 14, color: AppColors.textSecondary, height: 1.4),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDetailItem(String label, String value, {Color? color}) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(label,
-            style:
-                const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-        const SizedBox(height: 4),
-        Text(
-          value,
-          style: TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.bold,
-            color: color ?? AppColors.textPrimary,
-          ),
-          overflow: TextOverflow.ellipsis,
-        ),
-      ],
-    );
-  }
-}
-
-/// Hộp hành động kích hoạt phiên kiểm định lâm sàng
-class _ClinicalActionCard extends StatefulWidget {
-  const _ClinicalActionCard({
-    required this.patient,
-    required this.provider,
-  });
-
-  final Patient patient;
-  final SessionProvider provider;
-
-  @override
-  State<_ClinicalActionCard> createState() => _ClinicalActionCardState();
-}
-
-class _ClinicalActionCardState extends State<_ClinicalActionCard> {
-  bool _isCreatingSession = false;
-
-  Future<void> _handleStartSession(BuildContext context) async {
-    setState(() => _isCreatingSession = true);
-    try {
-      await widget.provider.startNewSession();
-      if (!context.mounted) return;
-      AppAlert.show(
-        context,
-        'Khởi tạo phiên kiểm định mới thành công! Đang chuyển hướng...',
-        tone: AppAlertTone.success,
-      );
-    } catch (e) {
-      if (context.mounted) {
-        showDialog(
-          context: context,
-          builder: (context) => AlertDialog(
-            backgroundColor: AppColors.panel,
-            title: const Text('Lỗi khởi tạo phiên'),
-            content: Text(
-              'Không thể kết nối API hoặc Server đang ngoại tuyến.\n\nChi tiết lỗi: $e\n\nVui lòng khởi chạy FastAPI server.',
-              style: const TextStyle(color: AppColors.textSecondary),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('ĐÓNG',
-                    style: TextStyle(color: AppColors.accent)),
+                child: wide
+                    ? Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SizedBox(width: 306, child: directory),
+                          const SizedBox(width: 12),
+                          Expanded(child: details),
+                        ],
+                      )
+                    : IndexedStack(
+                        index: showDetails ? 1 : 0,
+                        sizing: StackFit.expand,
+                        children: [directory, details],
+                      ),
               ),
             ],
           ),
         );
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isCreatingSession = false);
-      }
+      },
+    );
+  }
+}
+
+class _PatientDirectory extends StatefulWidget {
+  const _PatientDirectory({
+    required this.patients,
+    required this.selectedId,
+    required this.isLoading,
+    required this.unavailable,
+    required this.onRefresh,
+    required this.onSelected,
+  });
+
+  final List<Patient> patients;
+  final String? selectedId;
+  final bool isLoading;
+  final bool unavailable;
+  final VoidCallback onRefresh;
+  final ValueChanged<Patient> onSelected;
+
+  @override
+  State<_PatientDirectory> createState() => _PatientDirectoryState();
+}
+
+class _PatientDirectoryState extends State<_PatientDirectory> {
+  final _search = TextEditingController();
+
+  static final _combiningMark = RegExp(r'[\u0300-\u036f]');
+  static final _words = RegExp(r'\s+');
+  static final _accentGroups = {
+    'a': RegExp('[àáảãạăằắẳẵặâầấẩẫậ]'),
+    'e': RegExp('[èéẻẽẹêềếểễệ]'),
+    'i': RegExp('[ìíỉĩị]'),
+    'o': RegExp('[òóỏõọôồốổỗộơờớởỡợ]'),
+    'u': RegExp('[ùúủũụưừứửữự]'),
+    'y': RegExp('[ỳýỷỹỵ]'),
+    'd': RegExp('đ'),
+  };
+
+  static String _searchable(String value) {
+    var plain = value.toLowerCase().replaceAll(_combiningMark, '');
+    for (final entry in _accentGroups.entries) {
+      plain = plain.replaceAll(entry.value, entry.key);
     }
+    return plain;
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final hasOldSessions = widget.patient.sessions.isNotEmpty;
+    final query = _searchable(_search.text.trim());
+    final terms = query.isEmpty ? const <String>[] : query.split(_words);
+    final patients = widget.patients.where((patient) {
+      final value = _searchable('${patient.name} ${patient.id}');
+      return terms.every(value.contains);
+    }).toList()
+      ..sort((a, b) {
+        final comparison = _searchable(a.name).compareTo(_searchable(b.name));
+        return comparison == 0 ? a.id.compareTo(b.id) : comparison;
+      });
 
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        color: AppColors.panel,
-        border: Border.all(color: AppColors.border),
-        borderRadius: BorderRadius.circular(8),
+    return Material(
+      color: AppColors.panel,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: AppColors.border),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Icon(
-            Icons.play_circle_outline,
-            size: 64,
-            color: AppColors.accent.withValues(alpha: 0.8),
-          ),
-          const SizedBox(height: 16),
-          const Text(
-            'Bắt đầu phiên kiểm định mới',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 8),
-          const SizedBox(
-            width: 450,
-            child: Text(
-              'Mỗi phiên khám sẽ tạo một ID phiên riêng biệt. Quy trình bắt đầu bằng việc quét Baseline chân lành 10 giây để lấy dữ liệu chuẩn sinh học riêng của bệnh nhân.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
-            ),
-          ),
-          const SizedBox(height: 24),
-          _isCreatingSession
-              ? const CircularProgressIndicator()
-              : FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 28, vertical: 16),
-                    backgroundColor: AppColors.accent,
-                    foregroundColor: AppColors.onAccent,
-                  ),
-                  onPressed: widget.provider.isLoading
-                      ? null
-                      : () => _handleStartSession(context),
-                  icon: const Icon(Icons.rocket_launch, size: 20),
-                  label: const Text(
-                    'BẮT ĐẦU PHIÊN KHÁM MỚI',
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold, letterSpacing: 0.8),
-                  ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 7, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                      '${context.tr('Hồ sơ bệnh nhân')} (${patients.length})',
+                      translate: false,
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w700, fontSize: 15)),
                 ),
-          if (hasOldSessions) ...[
-            const SizedBox(height: 16),
-            Text(
-              'Bệnh nhân có ${widget.patient.sessions.length} phiên khám cũ trong lịch sử.',
-              style:
-                  const TextStyle(fontSize: 11, color: AppColors.textSecondary),
+                IconButton(
+                  onPressed: widget.isLoading ? null : widget.onRefresh,
+                  tooltip: context.tr('Tải lại hồ sơ'),
+                  icon: const Icon(Icons.refresh, size: 20),
+                ),
+              ],
             ),
-          ],
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: TextField(
+              controller: _search,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: context.tr('Tìm tên hoặc mã hồ sơ'),
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _search.text.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: context.tr('Xóa tìm kiếm'),
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () => setState(_search.clear),
+                      ),
+              ),
+            ),
+          ),
+          const Divider(height: 1),
+          if (widget.unavailable)
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: Text('Không tải được hồ sơ. Hãy thử tải lại.',
+                  style: TextStyle(color: AppColors.critical)),
+            ),
+          Expanded(
+            child: widget.isLoading && widget.patients.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : widget.unavailable && widget.patients.isEmpty
+                    ? const SizedBox.shrink()
+                    : patients.isEmpty
+                        ? Center(
+                            child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Text(
+                                query.isEmpty
+                                    ? 'Chưa có bệnh nhân nào'
+                                    : 'Không tìm thấy kết quả',
+                                textAlign: TextAlign.center),
+                          ))
+                        : ListView.separated(
+                            padding: const EdgeInsets.all(8),
+                            itemCount: patients.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 4),
+                            itemBuilder: (context, index) {
+                              final patient = patients[index];
+                              final selected = patient.id == widget.selectedId;
+                              return ListTile(
+                                selected: selected,
+                                selectedTileColor:
+                                    AppColors.accent.withValues(alpha: 0.09),
+                                shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(8)),
+                                leading: const CircleAvatar(
+                                  backgroundColor: AppColors.sidebar,
+                                  foregroundColor: AppColors.accent,
+                                  child: Icon(Icons.person_outline, size: 20),
+                                ),
+                                title: Text(patient.name,
+                                    translate: false,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w600)),
+                                trailing:
+                                    const Icon(Icons.chevron_right, size: 18),
+                                onTap: widget.isLoading
+                                    ? null
+                                    : () => widget.onSelected(patient),
+                              );
+                            },
+                          ),
+          ),
         ],
       ),
     );
   }
 }
 
-/// Dialog Stateful để thêm bệnh nhân mới với Form Validation
 class AddPatientDialog extends StatefulWidget {
-  const AddPatientDialog({super.key});
+  const AddPatientDialog({super.key, this.patient});
+
+  final Patient? patient;
 
   @override
   State<AddPatientDialog> createState() => AddPatientDialogState();
@@ -675,6 +349,8 @@ class AddPatientDialogState extends State<AddPatientDialog> {
   late final TextEditingController _weightController;
   late final TextEditingController _leftLegController;
   late final TextEditingController _rightLegController;
+  late final TextEditingController _conditionController;
+  late final TextEditingController _goalsController;
 
   LegSide _healthyLeg = LegSide.left;
   LegSide _prostheticLeg = LegSide.right;
@@ -683,12 +359,21 @@ class AddPatientDialogState extends State<AddPatientDialog> {
   @override
   void initState() {
     super.initState();
-    _nameController = TextEditingController();
-    _ageController = TextEditingController();
-    _heightController = TextEditingController();
-    _weightController = TextEditingController();
-    _leftLegController = TextEditingController();
-    _rightLegController = TextEditingController();
+    final patient = widget.patient;
+    _nameController = TextEditingController(text: patient?.name);
+    _ageController = TextEditingController(text: patient?.age.toString());
+    _heightController =
+        TextEditingController(text: patient?.heightCm.toString());
+    _weightController =
+        TextEditingController(text: patient?.weightKg.toString());
+    _leftLegController =
+        TextEditingController(text: patient?.leftLegLengthCm?.toString());
+    _rightLegController =
+        TextEditingController(text: patient?.rightLegLengthCm?.toString());
+    _conditionController = TextEditingController(text: patient?.injuryHistory);
+    _goalsController = TextEditingController(text: patient?.treatmentGoals);
+    _healthyLeg = patient?.healthyLeg ?? LegSide.left;
+    _prostheticLeg = patient?.prostheticLeg ?? LegSide.right;
   }
 
   @override
@@ -699,11 +384,13 @@ class AddPatientDialogState extends State<AddPatientDialog> {
     _weightController.dispose();
     _leftLegController.dispose();
     _rightLegController.dispose();
+    _conditionController.dispose();
+    _goalsController.dispose();
     super.dispose();
   }
 
   Future<void> _submitForm(BuildContext context) async {
-    if (!_formKey.currentState!.validate()) {
+    if (_isSubmitting || !_formKey.currentState!.validate()) {
       return;
     }
 
@@ -713,29 +400,53 @@ class AddPatientDialogState extends State<AddPatientDialog> {
     final age = int.parse(_ageController.text.trim());
     final height = double.parse(_heightController.text.trim());
     final weight = double.parse(_weightController.text.trim());
-    final leftLegLength = double.parse(_leftLegController.text.trim());
-    final rightLegLength = double.parse(_rightLegController.text.trim());
+    final leftLegLength = double.tryParse(_leftLegController.text.trim());
+    final rightLegLength = double.tryParse(_rightLegController.text.trim());
+    final condition = _conditionController.text.trim();
+    final goals = _goalsController.text.trim();
+    final patient = widget.patient;
 
     try {
       final provider = context.read<SessionProvider>();
-      await provider.createPatient(
-        name,
-        age,
-        height,
-        weight,
-        _healthyLeg,
-        _prostheticLeg,
-        leftLegLengthCm: leftLegLength,
-        rightLegLengthCm: rightLegLength,
-      );
+      if (patient == null) {
+        await provider.createPatient(
+          name,
+          age,
+          height,
+          weight,
+          _healthyLeg,
+          _prostheticLeg,
+          leftLegLengthCm: leftLegLength,
+          rightLegLengthCm: rightLegLength,
+          injuryHistory: condition,
+          treatmentGoals: goals,
+        );
+      } else {
+        final saved = await provider.updatePatientDetails(
+          patient.id,
+          name,
+          age,
+          height,
+          weight,
+          leftLegLength,
+          rightLegLength,
+          _healthyLeg,
+          _prostheticLeg,
+          condition,
+          goals,
+        );
+        if (!saved) throw StateError('Patient update failed');
+      }
 
       if (!context.mounted) return;
       AppAlert.show(
         context,
-        'Tạo hồ sơ bệnh án thành công!',
+        patient == null
+            ? 'Tạo hồ sơ bệnh án thành công!'
+            : 'Đã cập nhật hồ sơ.',
         tone: AppAlertTone.success,
       );
-      Navigator.of(context).pop();
+      Navigator.of(context).pop(true);
     } catch (e) {
       if (context.mounted) {
         showDialog(
@@ -743,9 +454,9 @@ class AddPatientDialogState extends State<AddPatientDialog> {
           builder: (context) => AlertDialog(
             backgroundColor: AppColors.panel,
             title: const Text('Lỗi kết nối'),
-            content: Text(
-              'Không thể ghi nhận bệnh án lên Database.\n\nChi tiết lỗi: $e\n\nVui lòng kiểm tra kết nối với FastAPI server.',
-              style: const TextStyle(color: AppColors.textSecondary),
+            content: const Text(
+              'Không lưu được hồ sơ. Hãy thử lại.',
+              style: TextStyle(color: AppColors.textSecondary),
             ),
             actions: [
               TextButton(
@@ -766,10 +477,11 @@ class AddPatientDialogState extends State<AddPatientDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final editing = widget.patient != null;
     return AlertDialog(
       backgroundColor: AppColors.panel,
-      title: const Text('Thêm bệnh án mới',
-          style: TextStyle(fontWeight: FontWeight.bold)),
+      title: Text(editing ? 'Chỉnh sửa hồ sơ' : 'Thêm bệnh án mới',
+          style: const TextStyle(fontWeight: FontWeight.bold)),
       content: SizedBox(
         width: 450,
         child: SingleChildScrollView(
@@ -789,8 +501,8 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                     if (val == null || val.trim().isEmpty) {
                       return context.tr('Họ tên không được để trống');
                     }
-                    if (val.trim().length < 3) {
-                      return context.tr('Tên quá ngắn (tối thiểu 3 ký tự)');
+                    if (val.trim().runes.length > 120) {
+                      return context.tr('Họ tên tối đa 120 ký tự');
                     }
                     return null;
                   },
@@ -834,8 +546,11 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                             return context.tr('Yêu cầu nhập chiều cao');
                           }
                           final parsed = double.tryParse(val.trim());
-                          if (parsed == null || parsed < 30 || parsed > 250) {
-                            return context.tr('Chiều cao 30 - 250 cm');
+                          if (parsed == null ||
+                              !parsed.isFinite ||
+                              parsed < 80 ||
+                              parsed > 230) {
+                            return context.tr('Chiều cao từ 80 đến 230 cm');
                           }
                           return null;
                         },
@@ -857,8 +572,11 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                       return context.tr('Yêu cầu nhập cân nặng');
                     }
                     final parsed = double.tryParse(val.trim());
-                    if (parsed == null || parsed < 2 || parsed > 250) {
-                      return context.tr('Cân nặng 2 - 250 kg');
+                    if (parsed == null ||
+                        !parsed.isFinite ||
+                        parsed < 15 ||
+                        parsed > 350) {
+                      return context.tr('Cân nặng từ 15 đến 350 kg');
                     }
                     return null;
                   },
@@ -882,7 +600,11 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                         decoration: const InputDecoration(
                           labelText: 'Dài chân trái (cm) *',
                           hintText: 'Hông đến mắt cá',
-                        ).localized(context),
+                        )
+                            .copyWith(
+                                labelText:
+                                    editing ? 'Dài chân trái (cm)' : null)
+                            .localized(context),
                         keyboardType: const TextInputType.numberWithOptions(
                             decimal: true),
                         validator: _validateLegLength,
@@ -895,7 +617,11 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                         decoration: const InputDecoration(
                           labelText: 'Dài chân phải (cm) *',
                           hintText: 'Hông đến mắt cá',
-                        ).localized(context),
+                        )
+                            .copyWith(
+                                labelText:
+                                    editing ? 'Dài chân phải (cm)' : null)
+                            .localized(context),
                         keyboardType: const TextInputType.numberWithOptions(
                             decimal: true),
                         validator: _validateLegLength,
@@ -932,7 +658,6 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                         if (val != null) {
                           setState(() {
                             _healthyLeg = val;
-                            // Đề xuất mặc định chân đối diện cho chân giả
                             _prostheticLeg = val == LegSide.left
                                 ? LegSide.right
                                 : LegSide.left;
@@ -943,8 +668,6 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                   ],
                 ),
                 const SizedBox(height: 8),
-
-                // Dropdown chân giả lắp đặt (Độc lập lựa chọn, có default tự động đề xuất)
                 Row(
                   children: [
                     const Expanded(
@@ -969,19 +692,35 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                         if (val != null) {
                           setState(() {
                             _prostheticLeg = val;
+                            _healthyLeg = val == LegSide.left
+                                ? LegSide.right
+                                : LegSide.left;
                           });
                         }
                       },
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
-                const Text(
-                  '* Mặc định chân giả lắp đặt ở phía đối diện chân lành. Trường hợp cụt cả hai chân hoặc đặc biệt khác, bạn có thể chỉnh thủ công chân giả giống chân lành.',
-                  style: TextStyle(
-                      fontSize: 11,
-                      color: AppColors.textSecondary,
-                      fontStyle: FontStyle.italic),
+                const SizedBox(height: 16),
+                TextFormField(
+                  key: const ValueKey('patient-condition-input'),
+                  controller: _conditionController,
+                  decoration: const InputDecoration(
+                    labelText: 'Tình trạng và tiền sử',
+                    alignLabelWithHint: true,
+                  ).localized(context),
+                  minLines: 2,
+                  maxLines: 4,
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _goalsController,
+                  decoration: const InputDecoration(
+                    labelText: 'Mục tiêu phục hồi',
+                    alignLabelWithHint: true,
+                  ).localized(context),
+                  minLines: 2,
+                  maxLines: 4,
                 ),
                 const SizedBox(height: 8),
               ],
@@ -1010,17 +749,19 @@ class AddPatientDialogState extends State<AddPatientDialog> {
                   foregroundColor: AppColors.onAccent,
                 ),
                 onPressed: () => _submitForm(context),
-                child: const Text('TẠO BỆNH ÁN'),
+                child: Text(editing ? 'Lưu thay đổi' : 'TẠO BỆNH ÁN'),
               ),
       ],
     );
   }
 
   String? _validateLegLength(String? value) {
-    if (value == null || value.trim().isEmpty) return 'Yêu cầu nhập số đo';
+    if (value == null || value.trim().isEmpty) {
+      return widget.patient == null ? context.tr('Yêu cầu nhập số đo') : null;
+    }
     final parsed = double.tryParse(value.trim());
-    if (parsed == null || parsed < 20 || parsed > 150) {
-      return 'Chiều dài 20 - 150 cm';
+    if (parsed == null || !parsed.isFinite || parsed < 20 || parsed > 150) {
+      return context.tr('Chiều dài 20 - 150 cm');
     }
     return null;
   }

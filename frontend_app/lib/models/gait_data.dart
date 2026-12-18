@@ -65,6 +65,22 @@ class ScanResult {
   final double fatigueSlope;
   final String? segmentId;
 
+  /// A stride covers two steps. Stored stride length is itself an estimate.
+  double? get estimatedWalkingSpeedMps {
+    final stepsPerMinute = cadence;
+    final strideMeters = strideLength;
+    if (stepsPerMinute == null ||
+        strideMeters == null ||
+        !stepsPerMinute.isFinite ||
+        !strideMeters.isFinite ||
+        stepsPerMinute <= 0 ||
+        strideMeters <= 0) {
+      return null;
+    }
+    final speed = stepsPerMinute * strideMeters / 120;
+    return speed.isFinite ? speed : null;
+  }
+
   ScanResult copyWith({
     String? id,
     String? label,
@@ -170,6 +186,7 @@ class GaitSession {
 
   final String id;
   final DateTime createdAt;
+  String exercise='', assistiveDevice='';
   SessionPhase phase;
   ScanResult? baseline;
   List<ScanResult> scans;

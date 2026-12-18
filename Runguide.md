@@ -22,10 +22,10 @@ flutter doctor
 
 ## 2. Clone dự án
 
-Clone trực tiếp branch `Cong`:
+Tải nhánh web `codex/web-20261218` bằng lệnh sau.
 
 ```powershell
-git clone -b Cong --single-branch https://github.com/Congpes/PhuchoiChanGia.git
+git clone -b codex/web-20261218 --single-branch https://github.com/Congpes/PhuchoiChanGia.git
 cd PhuchoiChanGia
 ```
 
@@ -37,7 +37,10 @@ Môi trường ảo `backend/venv` không được lưu trên Git. Mỗi máy ch
 python -m venv backend\venv
 backend\venv\Scripts\python.exe -m pip install --upgrade pip
 backend\venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\chay_backend.bat setup-rtm
 ```
+
+Lệnh `setup-rtm` chuẩn bị ONNX Runtime DirectML và tải trọng số YOLOX, RTMPose-x về thư mục `.tmp` trên máy.
 
 Khởi động backend:
 
@@ -61,6 +64,8 @@ http://127.0.0.1:8000/video_feed_1
 Luôn dùng Python trong `backend/venv`. Lệnh `python backend/main.py` có thể báo thiếu `cv2` nếu Python hệ thống chưa được cài dependency.
 
 ## 4. Cài đặt frontend lần đầu
+
+Nếu cần xem mẫu `phone-02`, đặt các tệp cục bộ `phone-02-frontal-rtmpose-x.mp4`, `phone-02-sagittal-rtmpose-x.mp4` và `phone-02-gait.json` trong `frontend_app/assets/demo/` trước khi chạy Flutter. Chức năng ghi camera trực tiếp không cần các tệp này.
 
 Mở một terminal khác tại thư mục dự án:
 
@@ -90,7 +95,7 @@ Backend khởi động trước nhưng chỉ mở camera sau khi người dùng 
 
 - Camera chính diện: đặt ngang tầm hông, vuông góc hướng đi; cung cấp nghiêng chậu và số đo mặt phẳng trán.
 - Camera mặt phẳng dọc: đặt ngang tầm hông, quay ngang 90 độ; cung cấp góc gập hông, gối và cổ chân.
-- Hai camera chạy ở `640 × 480`, mục tiêu `30 FPS`; backend ghép khung theo timestamp với sai lệch tối đa `40 ms`.
+- Mặc định backend yêu cầu hai camera ở `1280 × 720`, mục tiêu `20 FPS`. Tốc độ thực phụ thuộc thiết bị.
 
 Nhãn `SYNC xx ms` trên Tab Scan chuyển xanh khi hai camera cùng thấy pose và ghép được khung. Không mở đồng thời Zoom, Teams, Camera hoặc phần mềm khác đang chiếm webcam.
 
@@ -116,7 +121,9 @@ $env:FSR_SERIAL_BAUDRATE="9600"
 backend\venv\Scripts\python.exe backend\main.py
 ```
 
-Heatmap dùng ADC để giữ độ tương phản cảm biến; PeakFore và FSI dùng ma trận lực Newton. Nếu mới cắm một chân thì API chỉ báo bên đó kết nối, đây là hành vi bình thường.
+Trong **Chuẩn bị**, chọn **Cài FSR** và mở hộp hiệu chuẩn. Chọn hồ sơ đúng từng lót, nhấc chân khỏi sàn và lấy zero từng bên. Các hồ sơ có tên `provisional` là hệ số sơ bộ. Kiểm tra với tải chuẩn độc lập trước khi so sánh lực.
+
+Trong **Phân tích**, mở **FSI theo vùng và thì bước**, chọn ô gót và trước bàn mỗi bên rồi đánh dấu sáu mốc chạm và rời theo hướng dẫn. Đối chiếu với video cùng lượt vì mốc Bluetooth là lúc máy tính nhận xong khung.
 
 ## 8. Chạy nhanh trên Windows
 

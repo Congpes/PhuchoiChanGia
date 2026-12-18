@@ -5,7 +5,6 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart' hide Text;
 
 import '../l10n/localized_text.dart';
-import 'smoothed_line_chart.dart';
 import 'package:http/http.dart' as http;
 
 import '../theme/app_theme.dart';
@@ -439,8 +438,7 @@ class _RegionLineChart extends StatelessWidget {
 
     addSeries(left, AppColors.leftLeg);
     addSeries(right, _reportRightLine, dashed: true);
-    return SmoothedLineChart(
-      preserveValues: unit == 'N_demo60',
+    return LineChart(
       LineChartData(
         minX: 0,
         maxX: 100,

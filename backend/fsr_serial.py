@@ -18,8 +18,8 @@ INDEX_MAP_RIGHT = [
     [41, 29, 17, 5],
     [42, 30, 18, 6],
 ]
-# Verified hardware convention: RR is worn on the physical left foot, whose
-# four sensor columns are mirrored. LL is worn on the physical right foot.
+# Standard hardware convention: LL is worn on the physical left foot, whose
+# four sensor columns are mirrored. RR is worn on the physical right foot.
 INDEX_MAP_LEFT = [row[::-1] for row in INDEX_MAP_RIGHT]
 
 
@@ -41,6 +41,7 @@ class FsrSerialFrameParser:
         self.pending_bytes = bytearray()
         self.discard_until_newline = False
         self.invalid_lines = 0
+        self.interrupted_partial_frames = 0
 
     def feed_bytes(self, data: bytes) -> list[tuple[str, list[list[float]]]]:
         """A serial timeout is not a line boundary; keep split numbers intact."""
@@ -72,7 +73,10 @@ class FsrSerialFrameParser:
             return []
         marker = tokens[0].upper()
         if marker in ("LL", "RR"):
-            self.side = "left" if marker == "RR" else "right"
+            if self.values:
+                # A new marker supersedes an incomplete matrix, not a full packet.
+                self.interrupted_partial_frames += 1
+            self.side = "left" if marker == "LL" else "right"
             self.values = []
             tokens = tokens[1:]
         elif self.side is None:

@@ -4,7 +4,6 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart' hide Text;
 
 import '../l10n/localized_text.dart';
-import 'smoothed_line_chart.dart';
 
 import '../theme/app_theme.dart';
 import 'chart_labels.dart';
@@ -653,8 +652,7 @@ class _ThreePhaseLineChart extends StatelessWidget {
     if (heel.isNotEmpty) bars.add(_line(heel, heelColor));
     if (midfoot.isNotEmpty) bars.add(_line(midfoot, midfootColor));
     if (forefoot.isNotEmpty) bars.add(_line(forefoot, forefootColor));
-    return SmoothedLineChart(
-      preserveValues: unit == 'N_demo60',
+    return LineChart(
       LineChartData(
         minX: 0,
         maxX: _maxX,
@@ -724,7 +722,7 @@ class _ThreePhaseLineChart extends StatelessWidget {
         ),
         lineTouchData: const LineTouchData(enabled: false),
       ),
-      duration: const Duration(milliseconds: 220),
+      duration: Duration.zero,
       curve: Curves.easeOutCubic,
     );
   }

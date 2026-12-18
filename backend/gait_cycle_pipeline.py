@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Dict, Iterable, List
 
 import numpy as np
+from measurement_smoothing import denoise_trace, preserve_phase_extrema
 from step_events import (
     camera_step_intervals as _camera_step_intervals,
     pair_step_intervals as _pair_camera_intervals,
@@ -551,7 +552,9 @@ def build_synchronized_gait_cycles(
     """
     contacts = list(fsr_contacts or [])
     previous_release = {}
-    for anchor in _valid_fsr_contact_anchors(fsr_anchors):
+    # A synchronized event list (including an empty one) takes precedence.
+    # Reconstructing it from stance starts could bridge a hole we just rejected.
+    for anchor in _valid_fsr_contact_anchors(fsr_anchors if fsr_contacts is None else []):
         for side in ("left", "right"):
             step = anchor[side]
             contacts.append({"side": side, "start": previous_release.get(side),
@@ -771,17 +774,18 @@ def build_camera_gait_cycles(
                 "trunk": source.get("trunk", []),
                 "lateral_trunk": source.get("lateral_trunk", []),
             }.items():
-                curve = _normalized_interval(
-                    times,
-                    values,
-                    start,
-                    end,
-                    preserve_peak=metric in ("knee", "hip"),
+                # Segment on original observations, then filter inside the step.
+                # Retain missing samples as barriers and raw peaks for ROM/statistics.
+                interval = [(t, v) for t, v in zip(times, values) if start <= t <= end]
+                ts = [t for t, _ in interval]
+                observed = [v for _, v in interval]
+                curve = preserve_phase_extrema(
+                    _normalized_interval(ts, observed, start, end),
+                    _normalized_interval(ts, denoise_trace(ts, observed), start, end),
                 )
                 cycle[side]["rawSamples"][metric] = [
                     {"time": float(t), "value": float(v)}
-                    for t, v in zip(times, values)
-                    if start <= t <= end and np.isfinite(v)
+                    for t, v in interval if np.isfinite(v)
                 ]
                 cycle[side]["curves"][metric] = curve
                 # A valid camera knee step must not be discarded merely
